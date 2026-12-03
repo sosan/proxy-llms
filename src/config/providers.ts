@@ -51,7 +51,7 @@ const _ProviderConfigs = {
       'z-ai/glm5.1': 'z-ai/glm-5.1',
       'zai/glm-5.1': 'z-ai/glm-5.1',
       'zai/glm5.1': 'z-ai/glm-5.1',
-
+      'mistralai/mistral-large-4-1t-a52b': 'mistralai/mistral-large-4-1t-a52b',
       'minimaxai/minimax-m3': 'minimaxai/minimax-m3',
       'moonshotai/kimi-k3': 'moonshotai/kimi-k3',
       'z-ai/glm4.7': 'z-ai/glm4.7',
@@ -185,6 +185,22 @@ export const ModelDefaultsById: Record<string, ModelDefaults> = {
     endpoint: '/chat/completions',
     format: 'openai',
     temperature: 0.9,
+    top_p: 0.95,
+    max_tokens: 32768,
+    maxTokensCap: 32768,
+    stream: true,
+    supportsToolCalling: true,
+    extra: {
+      chat_template_kwargs: {
+        enable_thinking: true,
+        clear_thinking: false,
+      },
+    },
+  },
+  'nvidia/mistralai/mistral-large-4-1t-a52b': {
+    endpoint: '/chat/completions',
+    format: 'openai',
+    temperature: 0.5,
     top_p: 0.95,
     max_tokens: 32768,
     maxTokensCap: 32768,
