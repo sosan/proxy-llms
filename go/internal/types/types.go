@@ -1,0 +1,226 @@
+// Package types contains the shared data contracts of the Go port.
+package types
+
+// Config mirrors the Cloudflare Worker bindings (environment variables) used
+// by the TypeScript implementation.
+type Config struct {
+	NVIDIAAPIKey      string
+	NVIDIABaseURL     string
+	OpenRouterAPIKey  string
+	OpenRouterBaseURL string
+	LMStudioBaseURL   string
+	LlamaCppBaseURL   string
+	OllamaBaseURL     string
+
+	AnthropicOpusModel    string
+	AnthropicSonnetModel  string
+	AnthropicHaikuModel   string
+	AnthropicDefaultModel string
+
+	Debug                  bool
+	LogPayload             bool
+	LogMetrics             bool
+	NVMaxRequestsPerMinute string
+	NIMCircuitTTLms        int64
+	NIMStreamIdleTimeoutMs int64
+	NIMSlotDelayMs         int
+	NIMMaxQueueDelayMs     int
+	NIMMaxConcurrent       int
+	NIMMaxContextTokens    int
+
+	RTKEnabled     bool
+	CavemanEnabled bool
+	CavemanLevel   string
+
+	AnalyticsAccountID string
+	AnalyticsAPIToken  string
+	MetricsToken       string
+	ProxyAPIKey        string
+
+	GinapseEnabled    bool
+	GinapseBindingURL string
+	GinapseLocalURL   string
+	// GinapseMode selects the RPC surface: "worker" (default) uses the
+	// Cloudflare Worker's /internal/* routes, "go-serve" uses the Go binary's
+	// /api/* REST routes.
+	GinapseMode                 string
+	GinapseInternalHMAC         string
+	GinapseInternalHMACPrevious string
+	GinapsePublicHost           string
+	GinapseToken                string
+	Port                        string
+
+	// On-disk rotating logs: LogDir is the directory ("logs" by default;
+	// "off"/"none"/"false" disables), rotated at LogMaxBytes keeping
+	// LogMaxBackups timestamped backups.
+	LogDir        string
+	LogMaxBytes   int64
+	LogMaxBackups int
+	DuckDBPath    string
+}
+
+// MessageContentPart is a single part of a multimodal chat message.
+type MessageContentPart struct {
+	Type      string         `json:"type"`
+	Text      string         `json:"text,omitempty"`
+	ImageURL  *ImageURL      `json:"image_url,omitempty"`
+	ID        string         `json:"id,omitempty"`
+	Name      string         `json:"name,omitempty"`
+	Input     map[string]any `json:"input,omitempty"`
+	ToolUseID string         `json:"tool_use_id,omitempty"`
+}
+
+// ImageURL holds an image URL reference.
+type ImageURL struct {
+	URL string `json:"url"`
+}
+
+// ChatMessage is an OpenAI-compatible chat message.
+type ChatMessage struct {
+	Role    string `json:"role"`
+	Content any    `json:"content"`
+}
+
+// Payload is the generic request body. Unknown fields are preserved so that
+// provider-specific passthrough fields (tools, response_format, ...) survive.
+type Payload map[string]any
+
+// Model returns the value of the "model" field, if present.
+func (p Payload) Model() string {
+	if p == nil {
+		return ""
+	}
+	s, _ := p["model"].(string)
+	return s
+}
+
+// SetModel sets the "model" field.
+func (p Payload) SetModel(v string) {
+	p["model"] = v
+}
+
+// Stream reports whether the request asks for an SSE stream.
+func (p Payload) Stream() bool {
+	v, _ := p["stream"].(bool)
+	return v
+}
+
+// Messages returns the messages array as a slice of raw values.
+func (p Payload) Messages() []any {
+	if p == nil {
+		return nil
+	}
+	a, _ := p["messages"].([]any)
+	return a
+}
+
+// MaxTokens returns the numeric max_tokens field when present.
+func (p Payload) MaxTokens() (float64, bool) {
+	v, ok := p["max_tokens"].(float64)
+	return v, ok
+}
+
+// Clone returns a shallow copy of the payload.
+func (p Payload) Clone() Payload {
+	out := make(Payload, len(p))
+	for k, v := range p {
+		out[k] = v
+	}
+	return out
+}
+
+// APIResponse is the standard response envelope.
+type APIResponse struct {
+	Success   bool   `json:"success"`
+	Data      any    `json:"data"`
+	Error     any    `json:"error"`
+	Timestamp string `json:"timestamp"`
+}
+
+// ProcessState is the state of an async /api/process job.
+type ProcessState struct {
+	Status      string  `json:"status"`
+	Data        Payload `json:"data,omitempty"`
+	Result      any     `json:"result,omitempty"`
+	Error       string  `json:"error,omitempty"`
+	StartTime   int64   `json:"startTime,omitempty"`
+	CompletedAt int64   `json:"completedAt,omitempty"`
+	FailedAt    int64   `json:"failedAt,omitempty"`
+	Progress    float64 `json:"progress"`
+}
+
+// RateLimitConfig configures the in-memory rate limiter.
+type RateLimitConfig struct {
+	RequestsPerMinute int
+	MinRetryDelayMs   int
+	MaxRetryDelayMs   int
+	RateLimitDelayMs  int
+	MaxQueueDelayMs   int
+	JitterMs          int
+	CircuitBreakerTTL int
+	MaxConcurrent     int
+}
+
+// RetryStrategy configures retry backoff.
+type RetryStrategy struct {
+	BaseDelayMs       int
+	BackoffMultiplier int
+	MaxDelayMs        int
+	RateLimitRPM      int
+}
+
+// ProviderConfig describes an upstream provider.
+type ProviderConfig struct {
+	Endpoint            string
+	AlterEndpoint       string
+	Models              map[string]string
+	ModelOrder          []string
+	SupportsToolCalling bool
+	RateLimit           *RateLimitConfig
+	RetryStrategy       *RetryStrategy
+}
+
+// ModelDefaults holds per-model defaults and overrides.
+type ModelDefaults struct {
+	Endpoint            string
+	Temperature         *float64
+	TopP                *float64
+	MaxTokens           *float64
+	MaxTokensCap        float64
+	Stream              *bool
+	Extra               map[string]any
+	SupportsToolCalling *bool
+	Format              string
+	FrequencyPenalty    *float64
+	LogitBias           map[string]float64
+	PresencePenalty     *float64
+	RepetitionPenalty   *float64
+	ResponseFormat      map[string]any
+	Seed                *float64
+	Stop                []string
+	StructuredOutputs   *bool
+	Tools               []any
+	TopK                *float64
+}
+
+// RequestMetrics is one collected request record.
+type RequestMetrics struct {
+	RequestID          string
+	Model              string
+	Provider           string
+	IsStream           bool
+	UpstreamLatencyMs  float64
+	TotalProxyMs       float64
+	TTFTMs             float64
+	GenerationTimeMs   float64
+	UpstreamStatus     int
+	Timestamp          int64
+	PromptTokens       float64
+	CompletionTokens   float64
+	TotalTokens        float64
+	TokensPerSecond    float64
+	FinishReason       string
+	MaxTokensRequested float64
+	ErrorType          string
+	ErrorMessage       string
+}
