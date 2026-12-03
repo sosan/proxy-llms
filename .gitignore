@@ -24,3 +24,4 @@ openspec/
 opencode.json
 go/logs/
 go/bin/
+go/data/
