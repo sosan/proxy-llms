@@ -25,6 +25,7 @@ import (
 	"proxy-llms-go/internal/config"
 	"proxy-llms-go/internal/logger"
 	"proxy-llms-go/internal/ratelimit"
+	"proxy-llms-go/internal/tracing"
 	"proxy-llms-go/internal/types"
 	"proxy-llms-go/internal/utils"
 )
@@ -146,6 +147,13 @@ func (p *BaseProvider) TransformRequest(payload types.Payload, cfg types.Provide
 			continue
 		}
 		common[k] = v
+	}
+	// Forced values win over client passthrough (e.g. deterministic sampling
+	// for code models), matching the "last writer wins" order above.
+	if hasDefaults {
+		for k, v := range defaults.Force {
+			common[k] = v
+		}
 	}
 	return common, nil
 }
@@ -316,6 +324,9 @@ func ExecuteWithRetry[T any](
 		}
 
 		delay := retryDelayFor(pe, attempt, rateCfg)
+		if trace := tracing.FromContext(ctx); trace != nil {
+			trace.SetRetryDelay(attempt, delay)
+		}
 		logger.Info("[%s] Retrying after %.0fms (attempt %d/%d)", requestID, delay, attempt, RetryMaxAttempts)
 		if err := SleepWithContext(ctx, delay); err != nil {
 			return zero, err

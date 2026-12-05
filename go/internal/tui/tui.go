@@ -19,6 +19,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"proxy-llms-go/internal/logger"
+	"proxy-llms-go/internal/tracing"
 )
 
 // SlotInfo is one scheduled quota slot.
@@ -54,23 +55,24 @@ type LastRequest struct {
 
 // Snapshot mirrors the /debug/slots response.
 type Snapshot struct {
-	Provider           string         `json:"provider"`
-	Limit              int            `json:"limit"`
-	WindowMs           int64          `json:"windowMs"`
-	DispatchesInWindow int            `json:"dispatchesInWindow"`
-	DispatchWindowMs   int64          `json:"dispatchWindowMs"`
-	DispatchNextExpiry int64          `json:"dispatchNextExpiryMs"`
-	Used               int            `json:"used"`
-	Free               int            `json:"free"`
-	Slots              []SlotInfo     `json:"slots"`
-	ByKind             map[string]int `json:"byKind"`
-	Inflight           int            `json:"inflight"`
-	MaxConcurrent      int            `json:"maxConcurrent"`
-	CircuitOpen        bool           `json:"circuitOpen"`
-	CircuitRemainingMs int64          `json:"circuitRemainingMs"`
-	Context            *ContextInfo   `json:"context,omitempty"`
-	LastRequest        *LastRequest   `json:"lastRequest,omitempty"`
-	Error              string         `json:"error,omitempty"`
+	Provider           string           `json:"provider"`
+	Limit              int              `json:"limit"`
+	WindowMs           int64            `json:"windowMs"`
+	DispatchesInWindow int              `json:"dispatchesInWindow"`
+	DispatchWindowMs   int64            `json:"dispatchWindowMs"`
+	DispatchNextExpiry int64            `json:"dispatchNextExpiryMs"`
+	Used               int              `json:"used"`
+	Free               int              `json:"free"`
+	Slots              []SlotInfo       `json:"slots"`
+	ByKind             map[string]int   `json:"byKind"`
+	Inflight           int              `json:"inflight"`
+	MaxConcurrent      int              `json:"maxConcurrent"`
+	CircuitOpen        bool             `json:"circuitOpen"`
+	CircuitRemainingMs int64            `json:"circuitRemainingMs"`
+	Context            *ContextInfo     `json:"context,omitempty"`
+	LastRequest        *LastRequest     `json:"lastRequest,omitempty"`
+	Traces             []tracing.Record `json:"traces,omitempty"`
+	Error              string           `json:"error,omitempty"`
 }
 
 // Options controls the live view.
@@ -113,23 +115,24 @@ var buttons = []button{
 }
 
 type model struct {
-	opts      Options
-	client    *http.Client
-	vp        viewport.Model
-	ready     bool
-	width     int
-	height    int
-	snap      Snapshot
-	fetchErr  error
-	logs      []string
-	cursor    int  // raw log line under the cursor (moves freely with keys/mouse)
-	cursorCol int  // column (in cells) of the cursor within the line
-	anchor    int  // selection anchor line; -1 = no selection
-	anchorCol int  // selection anchor column
-	dragging  bool // left button held after a click in the log area
-	follow    bool // auto-scroll to the newest log line
-	focus     int
-	status    string
+	opts       Options
+	client     *http.Client
+	vp         viewport.Model
+	ready      bool
+	width      int
+	height     int
+	snap       Snapshot
+	fetchErr   error
+	logs       []string
+	cursor     int  // raw log line under the cursor (moves freely with keys/mouse)
+	cursorCol  int  // column (in cells) of the cursor within the line
+	anchor     int  // selection anchor line; -1 = no selection
+	anchorCol  int  // selection anchor column
+	dragging   bool // left button held after a click in the log area
+	follow     bool // auto-scroll to the newest log line
+	focus      int
+	showTraces bool
+	status     string
 }
 
 func orDash(s string) string {
@@ -158,7 +161,7 @@ func newModel(opts Options) *model {
 		vp:     vp,
 		anchor: -1,
 		follow: true,
-		status: "↑/↓ mueven el cursor, shift+↑/↓ o arrastrar con el ratón selecciona, 'a' copia todo, 'c' copia la selección.",
+		status: "↑/↓ mueven el cursor, shift+↑/↓ selecciona, 'a' copia todo, 'c' copia selección, 't' mezcla logs y trazas.",
 	}
 }
 
@@ -173,6 +176,30 @@ func (m *model) Init() tea.Cmd {
 // where the origin matters more than the severity: light orange for local
 // denials (nothing sent to NVIDIA), light red for NVIDIA API 429s.
 func levelStyle(line string) lipgloss.Style {
+	if strings.Contains(line, "tool_call") {
+		return toolCallStyle
+	}
+	if strings.Contains(line, "tool_result") {
+		return toolResultStyle
+	}
+	if strings.Contains(line, "upstream #") {
+		if strings.Contains(line, "HTTP 0") || strings.Contains(line, "· 4") || strings.Contains(line, "· 5") || strings.Contains(line, "retry") {
+			return warnStyle
+		}
+		return attemptStyle
+	}
+	if strings.Contains(line, "slots request=") {
+		return dimStyle
+	}
+	if strings.Contains(line, "continuación de prompt") {
+		return titleStyle
+	}
+	if strings.Contains(line, "upstream: no enviado") {
+		return localRateStyle
+	}
+	if strings.Contains(line, "upstream meta ·") {
+		return attemptStyle
+	}
 	switch {
 	case strings.Contains(line, "NVIDIA API 429") || strings.Contains(line, "NVIDIA_API_429") ||
 		strings.Contains(line, "upstream_rate_limited"):
@@ -198,6 +225,9 @@ func levelStyle(line string) lipgloss.Style {
 
 func (m *model) loadLogs() {
 	m.logs = logger.Tail(1000)
+	if m.showTraces {
+		m.logs = mergeLogsWithTraces(m.logs, m.snap.Traces)
+	}
 	if len(m.logs) == 0 {
 		m.vp.SetContent("")
 		return
@@ -228,6 +258,116 @@ func (m *model) loadLogs() {
 	} else {
 		m.ensureVisible()
 	}
+}
+
+// mergeLogsWithTraces adds a compact trace tree immediately after each
+// matching [trace] log row, keeping the prompt and its upstream activity
+// together in the left pane.
+func mergeLogsWithTraces(logs []string, traces []tracing.Record) []string {
+	byID := make(map[string]tracing.Record, len(traces))
+	for _, trace := range traces {
+		byID[trace.RequestID] = trace
+	}
+	merged := make([]string, 0, len(logs)+len(traces)*3)
+	for _, line := range logs {
+		merged = append(merged, line)
+		marker := "[trace] prompt="
+		at := strings.Index(line, marker)
+		if at < 0 {
+			continue
+		}
+		fields := strings.Fields(strings.TrimPrefix(line[at:], marker))
+		if len(fields) == 0 {
+			continue
+		}
+		id := fields[0]
+		trace, ok := byID[id]
+		if !ok {
+			continue
+		}
+		if trace.ParentRequestID != "" {
+			relation := "    ├─ continuación de prompt " + trace.ParentRequestID
+			for _, result := range trace.InputToolResult {
+				if result.ID == "" {
+					continue
+				}
+				if parent, exists := byID[trace.ParentRequestID]; exists {
+					for _, call := range parent.OutputToolCall {
+						if call.ID == result.ID {
+							relation += " · tool_call"
+							if call.Name != "" {
+								relation += " " + call.Name
+							}
+							relation += " · " + call.ID
+							break
+						}
+					}
+				}
+				break
+			}
+			merged = append(merged, relation)
+		}
+		for i, attempt := range trace.Attempts {
+			branch := "├─"
+			if i == len(trace.Attempts)-1 && len(trace.InputToolResult)+len(trace.OutputToolCall) == 0 {
+				branch = "└─"
+			}
+			row := fmt.Sprintf("    %s upstream #%d · HTTP %d · %.0fms", branch, attempt.Number, attempt.Status, attempt.DurationMs)
+			if attempt.Error != "" {
+				row += " · " + attempt.Error
+			}
+			if attempt.RetryDelayMs > 0 {
+				row += fmt.Sprintf(" · retry %.0fms", attempt.RetryDelayMs)
+			}
+			merged = append(merged, row)
+			if len(attempt.Diagnostics) > 0 {
+				keys := make([]string, 0, len(attempt.Diagnostics))
+				for key := range attempt.Diagnostics {
+					keys = append(keys, key)
+				}
+				sort.Strings(keys)
+				parts := make([]string, 0, len(keys))
+				for _, key := range keys {
+					parts = append(parts, key+"="+attempt.Diagnostics[key])
+				}
+				merged = append(merged, "       upstream meta · "+strings.Join(parts, " · "))
+			}
+		}
+		for i, result := range trace.InputToolResult {
+			branch := "├─"
+			if i == len(trace.InputToolResult)-1 && len(trace.OutputToolCall) == 0 {
+				branch = "└─"
+			}
+			label := "tool_result"
+			if result.Name != "" {
+				label += " " + result.Name
+			}
+			if result.ID != "" {
+				label += " · " + result.ID
+			}
+			merged = append(merged, "    "+branch+" "+label)
+		}
+		for i, call := range trace.OutputToolCall {
+			branch := "├─"
+			if i == len(trace.OutputToolCall)-1 {
+				branch = "└─"
+			}
+			label := "tool_call"
+			if call.Name != "" {
+				label += " " + call.Name
+			}
+			if call.ID != "" {
+				label += " · " + call.ID
+			}
+			merged = append(merged, "    "+branch+" "+label)
+		}
+		if trace.Status == http.StatusTooManyRequests && len(trace.Attempts) == 0 && trace.Error == "local_rate_limited" {
+			merged = append(merged, "    └─ upstream: no enviado · denegación local (circuito/cuota)")
+		}
+		merged = append(merged, fmt.Sprintf("       slots request=%d tool_result=%d tool_call=%d · finish=%s · parent=%s",
+			trace.Slots.Request, trace.Slots.ToolResult, trace.Slots.ToolCall, orDash(trace.FinishReason), orDash(trace.ParentRequestID)))
+	}
+	return merged
 }
 
 // renderSelected renders one raw log line highlighting the cell range
@@ -352,6 +492,115 @@ func (m *model) rawLineAt(yoffset int) int {
 	return max(0, len(m.logs)-1)
 }
 
+func renderTraces(traces []tracing.Record, fetchErr error, width, maxRows int) string {
+	var b strings.Builder
+	if fetchErr != nil {
+		b.WriteString(badStyle.Render("Error: " + fetchErr.Error()))
+		b.WriteString("\n")
+	}
+	if len(traces) == 0 {
+		b.WriteString(dimStyle.Render("Todavía no hay trazas de requests."))
+		return b.String()
+	}
+	rows := 0
+	write := func(line string) bool {
+		if rows >= maxRows-1 {
+			return false
+		}
+		if width > 1 && lipgloss.Width(line) > width {
+			line = truncateCells(line, width)
+		}
+		b.WriteString(line + "\n")
+		rows++
+		return true
+	}
+	shown := 0
+	for i := 0; i < len(traces) && shown < 5; i++ {
+		t := traces[i]
+		stamp := time.UnixMilli(t.TimestampMs).Local().Format("15:04:05")
+		statusStyle := okStyle
+		if t.Status >= 400 || t.Error != "" {
+			statusStyle = badStyle
+		}
+		root := fmt.Sprintf("● %s %s %s %s", stamp, t.RequestID, t.Model, statusStyle.Render(fmt.Sprintf("%d", t.Status)))
+		if !write(root) {
+			break
+		}
+		children := 0
+		if t.ParentRequestID != "" {
+			if !write("├─ follow-up de prompt " + t.ParentRequestID) {
+				break
+			}
+			children++
+		}
+		for _, attempt := range t.Attempts {
+			label := fmt.Sprintf("├─ upstream #%d · %d · %.0fms", attempt.Number, attempt.Status, attempt.DurationMs)
+			if attempt.Error != "" {
+				label += " · " + attempt.Error
+			}
+			if attempt.RetryDelayMs > 0 {
+				label += fmt.Sprintf(" · retry %.0fms", attempt.RetryDelayMs)
+			}
+			if !write(label) {
+				break
+			}
+			children++
+		}
+		for _, result := range t.InputToolResult {
+			label := "├─ tool_result"
+			if result.Name != "" {
+				label += " " + result.Name
+			}
+			if result.ID != "" {
+				label += " · " + result.ID
+			}
+			if !write(label) {
+				break
+			}
+			children++
+		}
+		for _, call := range t.OutputToolCall {
+			label := "└─ tool_call"
+			if call.Name != "" {
+				label += " " + call.Name
+			}
+			if call.ID != "" {
+				label += " · " + call.ID
+			}
+			if !write(label) {
+				break
+			}
+			children++
+		}
+		if children == 0 {
+			if !write(dimStyle.Render("└─ sin reintentos ni herramientas")) {
+				break
+			}
+		}
+		write(dimStyle.Render(fmt.Sprintf("   slots req=%d result=%d call=%d · finish=%s · %s",
+			t.Slots.Request, t.Slots.ToolResult, t.Slots.ToolCall, orDash(t.FinishReason), t.Provider)))
+		shown++
+		if rows >= maxRows-2 {
+			break
+		}
+	}
+	if shown == 0 {
+		b.WriteString(dimStyle.Render("Aumenta la altura del terminal para ver el árbol."))
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func truncateCells(s string, width int) string {
+	if width < 2 {
+		return "…"
+	}
+	runes := []rune(s)
+	for len(runes) > 0 && lipgloss.Width(string(runes))+1 > width {
+		runes = runes[:len(runes)-1]
+	}
+	return string(runes) + "…"
+}
+
 // selectionText returns the exact selected substring: full lines between the
 // anchor and cursor lines, trimmed to the anchor/cursor columns on the edge
 // lines.
@@ -403,6 +652,15 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.runAction("copy_all")
 		case "c":
 			return m.runAction("copy_sel")
+		case "t":
+			m.showTraces = !m.showTraces
+			if m.showTraces {
+				m.status = "Logs + trazas: prompt → upstream → tool_calls / tool_results (t vuelve a logs)"
+			} else {
+				m.status = "Logs normales (t muestra los árboles de trazas)"
+			}
+			m.loadLogs()
+			return m, nil
 		case "tab":
 			m.focus = (m.focus + 1) % len(buttons)
 			return m, nil
@@ -591,19 +849,22 @@ func buttonAt(x, y, logHeight, logWidth int) (int, bool) {
 }
 
 var (
-	titleStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
-	boxStyle    = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("240"))
-	okStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
-	badStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
-	dimStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
-	buttonStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Background(lipgloss.Color("238")).Padding(0, 1)
-	focusStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color("51")).Padding(0, 1)
-	selStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("201")).Background(lipgloss.Color("53"))
-	cursorStyle = lipgloss.NewStyle().Background(lipgloss.Color("238")).Foreground(lipgloss.Color("255"))
-	errStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
-	warnStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
-	noticeStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("51"))
-	debugStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	titleStyle      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
+	boxStyle        = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("240"))
+	okStyle         = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
+	badStyle        = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
+	dimStyle        = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	buttonStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Background(lipgloss.Color("238")).Padding(0, 1)
+	focusStyle      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color("51")).Padding(0, 1)
+	selStyle        = lipgloss.NewStyle().Foreground(lipgloss.Color("201")).Background(lipgloss.Color("53"))
+	cursorStyle     = lipgloss.NewStyle().Background(lipgloss.Color("238")).Foreground(lipgloss.Color("255"))
+	errStyle        = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
+	warnStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+	noticeStyle     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("51"))
+	debugStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	attemptStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("39"))
+	toolCallStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
+	toolResultStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("201"))
 	// Rate-limit origin: light orange = denied locally (no upstream call),
 	// light red = denied by the NVIDIA API itself.
 	localRateStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("216"))
@@ -655,8 +916,9 @@ func (m *model) View() tea.View {
 		renderButtons(m.focus),
 	}, "\n")
 	left := boxStyle.Width(logsWidth - 2).Height(boxHeight - 2).Render(leftInner)
+	rightTitle, rightContent := " SLOTS ", renderSlots(m.snap, m.fetchErr, slotsWidth-4, boxHeight-2)
 	right := boxStyle.Width(slotsWidth - 2).Height(boxHeight - 2).Render(
-		titleStyle.Render(" SLOTS ") + "\n" + renderSlots(m.snap, m.fetchErr, slotsWidth-4, boxHeight-2))
+		titleStyle.Render(rightTitle) + "\n" + rightContent)
 	view := tea.NewView(lipgloss.JoinHorizontal(lipgloss.Top, left, right))
 	view.AltScreen = true
 	view.MouseMode = tea.MouseModeCellMotion

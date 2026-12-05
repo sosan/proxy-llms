@@ -154,8 +154,17 @@ var ModelDefaultsById = map[string]types.ModelDefaults{
 	},
 	"nvidia/mistralai/mistral-large-4-1t-a52b": {
 		Endpoint: "/chat/completions", Format: "openai",
-		Temperature: f(0.5), TopP: f(0.95), MaxTokens: f(32768), MaxTokensCap: 32768,
-		Stream: bo(true), SupportsToolCalling: bo(true), Extra: chatTemplateEnableThinking(),
+		// Code workloads want determinism: temperature 0 makes the sampling
+		// greedy; top_p is left at the API default (1) because the docs advise
+		// against changing both at once.
+		// reasoning_effort is the supported switch for this model —
+		// chat_template_kwargs.enable_thinking is NOT honored. With "high" the
+		// response carries reasoning_content separately from the final answer.
+		// max_tokens includes reasoning, so leave headroom above the API
+		// default of 4096 to avoid ending mid-reasoning with null content.
+		Temperature: f(0), TopP: f(1), MaxTokens: f(16384), MaxTokensCap: 16384,
+		Stream: bo(true), SupportsToolCalling: bo(true),
+		Force: map[string]any{"temperature": 0, "top_p": 1, "reasoning_effort": "high"},
 	},
 	"nvidia/deepseek/deepseek-v4-flash-0731": {
 		Endpoint: "/chat/completions", Format: "openai",

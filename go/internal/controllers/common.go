@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"proxy-llms-go/internal/apierror"
+	"proxy-llms-go/internal/compress"
 	"proxy-llms-go/internal/logger"
 	"proxy-llms-go/internal/metrics"
 	"proxy-llms-go/internal/types"
@@ -31,12 +32,28 @@ func extractProviderFromModel(model string) *string {
 }
 
 // applyPayloadMiddlewares mirrors applyPayloadMiddlewares in controllers/models.ts.
-func applyPayloadMiddlewares(payload types.Payload, cfg types.Config, format string) types.Payload {
+// Order matters: RTK filters known tool-output shapes first, then generic
+// headroom-style compression crushes whatever large content remains, then
+// caveman steers output verbosity via the system prompt.
+func applyPayloadMiddlewares(payload types.Payload, cfg types.Config, format string, store *compress.CcrStore) types.Payload {
 	result := payload.Clone()
 	if cfg.RTKEnabled {
 		stats := rtkCompress(result, true)
 		if line := rtkFormatLog(stats); line != "" {
 			logger.Debug("%s", line)
+		}
+	}
+	if cfg.CompressionEnabled && store != nil {
+		if msgs, ok := result["messages"].([]any); ok {
+			compressed, stats := compress.CompressMessages(msgs, compress.Options{
+				Query: compress.ExtractQuery(msgs),
+				Store: store,
+			})
+			if stats.Compressed > 0 {
+				logger.Debug("[compress] messages=%d compressed=%d tokens %d -> %d (%.0f%% saved)",
+					stats.Messages, stats.Compressed, stats.TokensBefore, stats.TokensAfter, stats.Ratio()*100)
+				result["messages"] = compressed
+			}
 		}
 	}
 	if cfg.CavemanEnabled {
@@ -110,9 +127,12 @@ func cloneHeaders(src map[string]string) map[string]string {
 // to the metrics collector while preserving the payload byte-for-byte. When
 // idleTimeout > 0, a stream that stops sending bytes is aborted instead of
 // hanging until the harness disconnects.
-func proxySSE(w http.ResponseWriter, upstream *http.Response, collector *metrics.Collector, idleTimeout time.Duration, claudeFormat bool) {
+//
+// If the upstream answers 200 but closes without producing a single content
+// delta, retry is invoked once before any error event reaches the client:
+// NVIDIA has been observed returning empty streams that stay open 5 minutes.
+func proxySSE(w http.ResponseWriter, upstream *http.Response, collector *metrics.Collector, idleTimeout time.Duration, claudeFormat bool, retry func() (*http.Response, error)) {
 	logger.Debug("[stream] start requestId=%s upstreamStatus=%d idleTimeout=%s", collector.ID(), upstream.StatusCode, idleTimeout)
-	upstream.Body = newIdleTimeoutReader(upstream.Body, idleTimeout)
 	for k, values := range upstream.Header {
 		if strings.EqualFold(k, "Content-Length") {
 			continue
@@ -124,49 +144,104 @@ func proxySSE(w http.ResponseWriter, upstream *http.Response, collector *metrics
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no") // defeat reverse-proxy buffering (nginx et al.)
 	w.WriteHeader(upstream.StatusCode)
 
 	flusher, _ := w.(http.Flusher)
-	scanner := bufio.NewScanner(upstream.Body)
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		collector.ProcessSSELine(line)
-		if _, err := io.WriteString(w, line+"\n"); err != nil {
-			logger.Warn("[stream] failed writing to client: %v", err)
-			info := &metrics.ErrorInfo{Type: "client_stream_write_error", Message: err.Error()}
+	// Flush headers immediately so the client sees the 200 + SSE headers at
+	// once instead of waiting for the first upstream line.
+	if flusher != nil {
+		flusher.Flush()
+	}
+	retried := false
+	scratch := make([]byte, 0, 64*1024) // reused per line: one Write, no per-line alloc
+	for {
+		collector.SetUpstreamRequestID(strings.TrimSpace(upstream.Header.Get("X-Request-Id")))
+		collector.MarkUpstreamStart()
+		upstream.Body = newIdleTimeoutReader(upstream.Body, idleTimeout)
+		scanner := bufio.NewScanner(upstream.Body)
+		scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+		for scanner.Scan() {
+			line := scanner.Text()
+			collector.ProcessSSELine(line)
+			if _, err := w.Write(append(append(scratch[:0], line...), '\n')); err != nil {
+				logger.Warn("[stream] failed writing to client: %v", err)
+				collector.SetEOFKind("client_write_error")
+				info := &metrics.ErrorInfo{Type: "client_stream_write_error", Message: err.Error()}
+				collector.SetStreamError(info)
+				collector.RecordStreaming(upstream.StatusCode, info)
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			if errors.Is(err, ErrStreamIdle) {
+				// Same policy as the empty-EOF case below: an idle upstream
+				// that produced no content at all is retried once before the
+				// client sees an error (observed NVIDIA failure mode).
+				empty := collector.ContentChunks() == 0 && collector.StreamErrorType() == ""
+				if empty && !retried && retry != nil {
+					_ = upstream.Body.Close()
+					next, rerr := retry()
+					if rerr == nil && next != nil && next.Body != nil {
+						retried = true
+						collector.SetRetries(1)
+						collector.ResetPending()
+						collector.SetUpstreamStatus(next.StatusCode)
+						logger.Warn("[stream] id=%s idle before any content, retrying once", collector.ID())
+						upstream = next
+						continue
+					}
+					logger.Warn("[stream] id=%s idle before any content; retry failed: %v", collector.ID(), rerr)
+				}
+				logger.Warn("[stream] idle timeout requestId=%s: %v", collector.ID(), err)
+				collector.SetEOFKind("idle_timeout")
+				info := &metrics.ErrorInfo{Type: "stream_idle_timeout", Message: err.Error()}
+				writeStreamErrorEventAs(w, flusher, err.Error(), claudeFormat, "stream_idle_timeout")
+				collector.RecordStreaming(upstream.StatusCode, info)
+				return
+			}
+			logger.Error("[stream] error reading upstream requestId=%s: %v", collector.ID(), err)
+			collector.SetEOFKind("read_error")
+			info := &metrics.ErrorInfo{Type: "upstream_stream_read_error", Message: err.Error()}
 			collector.SetStreamError(info)
+			writeStreamErrorEventAs(w, flusher, err.Error(), claudeFormat, "upstream_stream_read_error")
 			collector.RecordStreaming(upstream.StatusCode, info)
 			return
 		}
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		if errors.Is(err, ErrStreamIdle) {
-			logger.Warn("[stream] idle timeout requestId=%s: %v", collector.ID(), err)
-			info := &metrics.ErrorInfo{Type: "stream_idle_timeout", Message: err.Error()}
-			writeStreamErrorEventAs(w, flusher, err.Error(), claudeFormat, "stream_idle_timeout")
-			collector.RecordStreaming(upstream.StatusCode, info)
+		if collector.StreamFinished() {
+			collector.SetEOFKind("done")
+			logger.Debug("[stream] end requestId=%s status=%d", collector.ID(), upstream.StatusCode)
+			collector.Flush(upstream.StatusCode)
 			return
 		}
-		logger.Error("[stream] error reading upstream requestId=%s: %v", collector.ID(), err)
-		info := &metrics.ErrorInfo{Type: "upstream_stream_read_error", Message: err.Error()}
-		collector.SetStreamError(info)
-		writeStreamErrorEventAs(w, flusher, err.Error(), claudeFormat, "upstream_stream_read_error")
-		collector.RecordStreaming(upstream.StatusCode, info)
-		return
-	}
-	if !collector.StreamFinished() {
+
+		// No terminal marker. Retry once when the stream carried no content
+		// at all, before telling the client it was incomplete.
+		empty := collector.ContentChunks() == 0 && collector.StreamErrorType() == ""
+		if empty && !retried && retry != nil {
+			_ = upstream.Body.Close()
+			next, err := retry()
+			if err == nil && next != nil && next.Body != nil {
+				retried = true
+				collector.SetRetries(1)
+				collector.ResetPending()
+				collector.SetUpstreamStatus(next.StatusCode)
+				logger.Warn("[stream] id=%s empty upstream stream (no content), retrying once", collector.ID())
+				upstream = next
+				continue
+			}
+			logger.Warn("[stream] id=%s empty upstream stream; retry failed: %v", collector.ID(), err)
+		}
+		collector.SetEOFKind("incomplete")
 		message := "Upstream stream ended before its terminal [DONE] marker"
 		info := &metrics.ErrorInfo{Type: "incomplete_stream", Message: message}
 		writeStreamErrorEventAs(w, flusher, message, claudeFormat, "incomplete_stream")
 		collector.RecordStreaming(upstream.StatusCode, info)
 		return
 	}
-	logger.Debug("[stream] end requestId=%s status=%d", collector.ID(), upstream.StatusCode)
-	collector.Flush(upstream.StatusCode)
 }
 
 func writeStreamErrorEvent(w http.ResponseWriter, flusher http.Flusher, message string, claudeFormat bool) {

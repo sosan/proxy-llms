@@ -1,0 +1,24 @@
+# Configuración de proveedores locales para oh-my-pi (OMP).
+# Los IDs de modelo se descubren desde cada servidor porque providers.ts
+# declara models: {} para los proveedores locales.
+providers:
+  lm-studio:
+    baseUrl: http://localhost:1234/v1
+    auth: none
+    api: openai-completions
+    discovery:
+      type: lm-studio
+
+  llama.cpp:
+    baseUrl: http://localhost:8080
+    auth: none
+    api: openai-completions
+    discovery:
+      type: llama.cpp
+
+  ollama:
+    baseUrl: http://localhost:11434
+    auth: none
+    api: openai-responses
+    discovery:
+      type: ollama

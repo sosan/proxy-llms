@@ -18,6 +18,19 @@ function sanitizeNvidiaPayload(payload: unknown): unknown {
   const p = payload as Record<string, unknown>
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   const { frequency_penalty, presence_penalty, logprobs, top_logprobs, seed, ...rest } = p
+  // NVIDIA NIM only accepts reasoning_effort low|medium|high on most models;
+  // harnesses (e.g. oh-my-pi) send xhigh/minimal/max/none, which NIM rejects
+  // with a bare 400 "Invalid request". Normalize instead of passing through.
+  const effort = rest.reasoning_effort
+  if (typeof effort === 'string') {
+    const e = effort.toLowerCase()
+    if (e === 'low' || e === 'medium' || e === 'high') rest.reasoning_effort = e
+    else if (e === 'xhigh' || e === 'max') rest.reasoning_effort = 'high'
+    else if (e === 'minimal') rest.reasoning_effort = 'low'
+    else delete rest.reasoning_effort
+  } else if (effort !== undefined) {
+    delete rest.reasoning_effort
+  }
   return rest
 }
 

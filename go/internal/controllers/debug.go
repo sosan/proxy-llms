@@ -29,25 +29,34 @@ func (a *App) HandleSlotDebug(w http.ResponseWriter, r *http.Request) {
 		"maxConcurrent":        snap.MaxConcurrent,
 		"circuitOpen":          snap.CircuitOpen,
 		"circuitRemainingMs":   snap.CircuitRemainingMs,
+		"traces":               a.RecentTraces(8),
 	}
 	if ctx := a.LastContext(); ctx != nil {
 		body["context"] = ctx
 	}
 	if lm := a.LastMetrics(); lm != nil {
 		body["lastRequest"] = map[string]any{
-			"id":           lm.RequestID,
-			"model":        lm.Model,
-			"provider":     lm.Provider,
-			"status":       lm.UpstreamStatus,
-			"stream":       lm.IsStream,
-			"ttftMs":       lm.TTFTMs,
-			"genMs":        lm.GenerationTimeMs,
-			"totalMs":      lm.TotalProxyMs,
-			"promptTokens": lm.PromptTokens,
-			"completion":   lm.CompletionTokens,
-			"tokPerSec":    lm.TokensPerSecond,
-			"finish":       lm.FinishReason,
-			"error":        lm.ErrorType,
+			"id":             lm.RequestID,
+			"model":          lm.Model,
+			"provider":       lm.Provider,
+			"status":         lm.UpstreamStatus,
+			"stream":         lm.IsStream,
+			"ttftMs":         lm.TTFTMs,
+			"genMs":          lm.GenerationTimeMs,
+			"totalMs":        lm.TotalProxyMs,
+			"promptTokens":   lm.PromptTokens,
+			"completion":     lm.CompletionTokens,
+			"tokPerSec":      lm.TokensPerSecond,
+			"finish":         lm.FinishReason,
+			"error":          lm.ErrorType,
+			"chunks":         lm.Chunks,
+			"chars":          lm.Chars,
+			"retries":        lm.Retries,
+			"firstContentMs": lm.FirstContentMs,
+			"maxGapMs":       lm.MaxGapMs,
+			"upstreamMs":     lm.UpstreamMs,
+			"eofKind":        lm.EOFKind,
+			"upstreamId":     lm.UpstreamRequestID,
 		}
 	}
 	utils.WriteJSON(w, http.StatusOK, body, nil)

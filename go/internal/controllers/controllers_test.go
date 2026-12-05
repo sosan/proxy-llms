@@ -9,6 +9,7 @@ import (
 
 	"proxy-llms-go/internal/config"
 	"proxy-llms-go/internal/logger"
+	"proxy-llms-go/internal/metrics"
 	"proxy-llms-go/internal/middleware"
 	"proxy-llms-go/internal/types"
 )
@@ -256,5 +257,63 @@ func TestAccessLogDistinguishesLocalAndUpstream429(t *testing.T) {
 		if !strings.Contains(strings.Join(lines, "\n"), tc.want) {
 			t.Errorf("missing %q in %v", tc.want, lines)
 		}
+	}
+}
+
+func TestProxySSERetriesEmptyUpstreamOnce(t *testing.T) {
+	var got types.RequestMetrics
+	c := metrics.NewCollector(nil, types.Config{}, "req-empty", "m", "nvidia", true, 0)
+	c.OnMetrics = func(m types.RequestMetrics) { got = m }
+
+	empty := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		// A valid data line with no choices: the first-chunk marker fires but
+		// no content is produced, which is the observed NVIDIA failure mode.
+		Body: io.NopCloser(strings.NewReader("data: {}\n\n")),
+	}
+	retries := 0
+	retry := func() (*http.Response, error) {
+		retries++
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"X-Request-Id": []string{"upstream-123"}},
+			Body: io.NopCloser(strings.NewReader(
+				"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")),
+		}, nil
+	}
+
+	rec := httptest.NewRecorder()
+	proxySSE(rec, empty, c, 0, false, retry)
+	body := rec.Body.String()
+	if !strings.Contains(body, "ok") || !strings.Contains(body, "[DONE]") {
+		t.Fatalf("client did not receive the retried stream: %q", body)
+	}
+	if strings.Contains(body, "incomplete_stream") {
+		t.Fatalf("client saw an error before the retry: %q", body)
+	}
+	if retries != 1 {
+		t.Fatalf("retry calls=%d want 1", retries)
+	}
+	if got.Retries != 1 || got.Chunks == 0 || got.EOFKind != "done" || got.UpstreamRequestID != "upstream-123" {
+		t.Fatalf("metrics not captured: %+v", got)
+	}
+}
+
+func TestProxySSEDoesNotRetryWhenStreamHasContent(t *testing.T) {
+	c := metrics.NewCollector(nil, types.Config{}, "req-ok", "m", "nvidia", true, 0)
+	upstream := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{},
+		Body: io.NopCloser(strings.NewReader(
+			"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n")),
+	}
+	called := false
+	proxySSE(httptest.NewRecorder(), upstream, c, 0, false, func() (*http.Response, error) {
+		called = true
+		return nil, nil
+	})
+	if called {
+		t.Fatal("must not retry a stream that already produced content")
 	}
 }

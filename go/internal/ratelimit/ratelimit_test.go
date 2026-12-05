@@ -3,11 +3,13 @@ package ratelimit
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"proxy-llms-go/internal/config"
+	"proxy-llms-go/internal/storage"
 	"proxy-llms-go/internal/types"
 )
 
@@ -153,6 +155,120 @@ func TestCircuitTTLOverride(t *testing.T) {
 	}
 	if got := New(types.Config{}).CircuitTTL("nvidia"); got != 2_400_000 {
 		t.Fatalf("default CircuitTTL=%d want 2400000 (40 min NIM penalty)", got)
+	}
+}
+
+func TestExpiredCircuitIsClosedDurably(t *testing.T) {
+	db, err := storage.Open(filepath.Join(t.TempDir(), "rate.duckdb"))
+	if err != nil {
+		t.Fatalf("open DuckDB: %v", err)
+	}
+	defer db.Close()
+
+	clk := testNow
+	l, err := NewWithDB(types.Config{NIMMaxQueueDelayMs: 60_000}, db)
+	if err != nil {
+		t.Fatalf("NewWithDB: %v", err)
+	}
+	l.SetClockForTest(func() int64 { return clk })
+	l.jitterFn = func() float64 { return 0 }
+
+	l.OpenCircuit("nvidia", 1_000)
+	before, err := NewWithDB(types.Config{}, db)
+	if err != nil {
+		t.Fatalf("restart before expiry: %v", err)
+	}
+	before.SetClockForTest(func() int64 { return clk })
+	if !before.Status("nvidia").CircuitBreaker.Open {
+		t.Fatal("restart before expiry must keep the circuit open")
+	}
+
+	clk += 2_000
+	if _, err := l.Reserve(context.Background(), "nvidia"); err != nil {
+		t.Fatalf("reserve after expiry: %v", err)
+	}
+	after, err := NewWithDB(types.Config{}, db)
+	if err != nil {
+		t.Fatalf("restart after expiry: %v", err)
+	}
+	after.SetClockForTest(func() int64 { return clk })
+	if until, ok := after.circuits["nvidia"]; ok {
+		t.Fatalf("restart replayed a circuit that already expired: openUntil=%d", until)
+	}
+
+	// The dispatch gate must close an expired circuit durably too.
+	l.OpenCircuit("nvidia", 1_000)
+	clk += 2_000
+	if ok, _, reason := l.TryDispatch("nvidia"); !ok || reason != "" {
+		t.Fatalf("dispatch after expiry: ok=%v reason=%q", ok, reason)
+	}
+	afterDispatch, err := NewWithDB(types.Config{}, db)
+	if err != nil {
+		t.Fatalf("restart after dispatch: %v", err)
+	}
+	afterDispatch.SetClockForTest(func() int64 { return clk })
+	if until, ok := afterDispatch.circuits["nvidia"]; ok {
+		t.Fatalf("dispatch gate did not close the circuit durably: openUntil=%d", until)
+	}
+}
+
+// A cancelled request must not keep charging the local window after a restart.
+func TestRefundedSlotsAreNotRestoredOnRestart(t *testing.T) {
+	db, err := storage.Open(filepath.Join(t.TempDir(), "rate.duckdb"))
+	if err != nil {
+		t.Fatalf("open DuckDB: %v", err)
+	}
+	defer db.Close()
+
+	clk := time.Now().UnixMilli()
+	l, err := NewWithDB(types.Config{NIMSlotDelayMs: 2500}, db)
+	if err != nil {
+		t.Fatalf("NewWithDB: %v", err)
+	}
+	l.SetClockForTest(func() int64 { return clk })
+	l.jitterFn = func() float64 { return 0 }
+
+	res, err := l.ReserveWithCost(context.Background(), "nvidia", 2)
+	if err != nil || !res.Allowed {
+		t.Fatalf("reserve: %+v err=%v", res, err)
+	}
+	if got := l.DebugSnapshot("nvidia").Used; got != 2 {
+		t.Fatalf("used after reserve=%d want 2", got)
+	}
+	l.RefundReservation("nvidia", res.Token, res.ScheduledAt, 2)
+	if got := l.DebugSnapshot("nvidia").Used; got != 0 {
+		t.Fatalf("used after refund=%d want 0", got)
+	}
+	if got := l.DebugSnapshot("nvidia").Inflight; got != 0 {
+		t.Fatalf("inflight after refund=%d want 0", got)
+	}
+
+	restarted, err := NewWithDB(types.Config{NIMSlotDelayMs: 2500}, db)
+	if err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	restarted.SetClockForTest(func() int64 { return clk })
+	if got := restarted.DebugSnapshot("nvidia").Used; got != 0 {
+		t.Fatalf("restart restored refunded slots: used=%d", got)
+	}
+}
+
+// Closing an already expired circuit is a cleanup: a failed DuckDB write must
+// not latch storageFailed and deny every later request.
+func TestCircuitClosePersistenceFailureIsBestEffort(t *testing.T) {
+	db, err := storage.Open(filepath.Join(t.TempDir(), "rate.duckdb"))
+	if err != nil {
+		t.Fatalf("open DuckDB: %v", err)
+	}
+	defer db.Close()
+	l, err := NewWithDB(types.Config{}, db)
+	if err != nil {
+		t.Fatalf("NewWithDB: %v", err)
+	}
+	db.Close() // simulate a failed durable write for the cleanup event
+	l.persistBestEffort([]storage.RateEvent{{TimestampMs: testNow, Provider: "nvidia", Event: "circuit_close"}}, "circuit_close")
+	if l.storageFailed != nil {
+		t.Fatalf("failed circuit_close write must not latch storage failure: %v", l.storageFailed)
 	}
 }
 

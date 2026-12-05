@@ -177,16 +177,48 @@ func TestLoadConfigNIMOverrides(t *testing.T) {
 	}
 }
 
+func TestMistralLargeNIMDefaults(t *testing.T) {
+	got, ok := ResolveModelDefaults("nvidia/mistralai/mistral-large-4-1t-a52b")
+	if !ok {
+		t.Fatal("mistral-large-4-1t-a52b defaults missing")
+	}
+	if got.MaxTokens == nil || *got.MaxTokens != 16384 {
+		t.Fatalf("max_tokens=%v want 16384", got.MaxTokens)
+	}
+	if got.MaxTokensCap != 16384 {
+		t.Fatalf("max_tokens_cap=%v want 16384", got.MaxTokensCap)
+	}
+	if got.Temperature == nil || *got.Temperature != 0 {
+		t.Fatalf("temperature=%v want 0 (deterministic)", got.Temperature)
+	}
+	if got.TopP == nil || *got.TopP != 1 {
+		t.Fatalf("top_p=%v want 1 (API default)", got.TopP)
+	}
+	if got.Force["reasoning_effort"] != "high" {
+		t.Fatalf("forced reasoning_effort=%v want high", got.Force["reasoning_effort"])
+	}
+	if got.Force["temperature"] != 0 || got.Force["top_p"] != 1 {
+		t.Fatalf("forced sampling=%v want temperature=0 top_p=1", got.Force)
+	}
+	if _, ignored := got.Extra["chat_template_kwargs"]; ignored {
+		t.Fatal("this model ignores chat_template_kwargs")
+	}
+}
+
 func TestDefaultCircuitTTLAndRPM(t *testing.T) {
 	// Clear any inherited environment from the host.
 	t.Setenv("NVIDIA_MAX_REQUESTS_PER_MINUTE", "")
 	t.Setenv("NIM_CIRCUIT_TTL_MS", "")
+	t.Setenv("NIM_MAX_CONCURRENT", "")
 	cfg := LoadConfig()
 	if cfg.NIMCircuitTTLms != 2_400_000 {
 		t.Fatalf("default circuit ttl=%d (want 40 min)", cfg.NIMCircuitTTLms)
 	}
 	if ProviderConfigs["nvidia"].RateLimit.RequestsPerMinute != 32 {
 		t.Fatalf("default rpm=%d", ProviderConfigs["nvidia"].RateLimit.RequestsPerMinute)
+	}
+	if cfg.NIMMaxConcurrent != 2 {
+		t.Fatalf("default concurrent leases=%d want 2", cfg.NIMMaxConcurrent)
 	}
 	var _ types.Config = cfg
 }

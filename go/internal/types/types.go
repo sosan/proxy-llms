@@ -28,9 +28,10 @@ type Config struct {
 	NIMMaxConcurrent       int
 	NIMMaxContextTokens    int
 
-	RTKEnabled     bool
-	CavemanEnabled bool
-	CavemanLevel   string
+	RTKEnabled         bool
+	CavemanEnabled     bool
+	CavemanLevel       string
+	CompressionEnabled bool
 
 	AnalyticsAccountID string
 	AnalyticsAPIToken  string
@@ -201,6 +202,9 @@ type ModelDefaults struct {
 	StructuredOutputs   *bool
 	Tools               []any
 	TopK                *float64
+	// Force is applied last, after client passthrough fields. Use it for
+	// sampling settings that must not be overridden by the caller.
+	Force map[string]any
 }
 
 // RequestMetrics is one collected request record.
@@ -223,4 +227,15 @@ type RequestMetrics struct {
 	MaxTokensRequested float64
 	ErrorType          string
 	ErrorMessage       string
+
+	// Stream diagnostics (persisted in DuckDB) — useful for distinguishing a
+	// slow model from an upstream that answered 200 but emitted no data.
+	Chunks            int
+	Chars             int
+	Retries           int
+	FirstContentMs    float64
+	MaxGapMs          float64
+	UpstreamMs        float64
+	EOFKind           string
+	UpstreamRequestID string
 }

@@ -181,6 +181,8 @@ func NewWithDB(cfg types.Config, db *storage.DB) (*Limiter, error) {
 			l.circuits[event.Provider] = event.CircuitTill
 		case "circuit_close":
 			delete(l.circuits, event.Provider)
+		case "slot_refund":
+			l.removeSlot(float64(event.TimestampMs), event.SlotKind, true)
 		}
 	}
 	if len(l.slots) > 1 {
@@ -212,6 +214,69 @@ func (l *Limiter) persistRateEvents(events []storage.RateEvent) error {
 		return err
 	}
 	return nil
+}
+
+// removeSlot drops one slot scheduled at "at" and returns its kind. Timestamps
+// are compared with a 1ms tolerance because jitted schedules are fractional
+// while the durable event stores whole milliseconds.
+func (l *Limiter) removeSlot(at float64, kind string, matchKind bool) (string, bool) {
+	for i, ts := range l.slots {
+		if math.Abs(ts-at) > 1 {
+			continue
+		}
+		removedKind := ""
+		if i < len(l.slotKinds) {
+			removedKind = l.slotKinds[i]
+		}
+		if matchKind && removedKind != kind {
+			continue
+		}
+		l.slots = append(l.slots[:i], l.slots[i+1:]...)
+		if i < len(l.slotKinds) {
+			l.slotKinds = append(l.slotKinds[:i], l.slotKinds[i+1:]...)
+		}
+		return removedKind, true
+	}
+	return "", false
+}
+
+// RefundReservation cancels a reservation that never reached the upstream
+// provider (e.g. the client cancelled while waiting for its scheduled slot).
+// It releases the lease and removes the reserved slots, durably, so a restart
+// does not charge the same cancelled requests again.
+func (l *Limiter) RefundReservation(provider, token string, scheduledAt int64, cost int) {
+	provider = normalizeProvider(provider)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if leases := l.leases[provider]; leases != nil {
+		delete(leases, token)
+	}
+	slotDelay := float64(l.effectiveRateLimit(provider).MinRetryDelayMs)
+	events := make([]storage.RateEvent, 0, cost)
+	for i := 0; i < cost; i++ {
+		at := float64(scheduledAt) + float64(i)*slotDelay
+		kind, ok := l.removeSlot(at, "", false)
+		if !ok {
+			continue
+		}
+		events = append(events, storage.RateEvent{
+			TimestampMs: int64(at), Provider: provider, Event: "slot_refund", SlotKind: kind,
+		})
+	}
+	l.persistBestEffort(events, "slot_refund")
+}
+
+// persistBestEffort records bookkeeping-only events (circuit_close,
+// slot_refund). A failed write must NOT latch storageFailed: those events only
+// clean up state that no longer applies, so denying every later request would
+// be disproportionate. The in-memory state is changed either way.
+func (l *Limiter) persistBestEffort(events []storage.RateEvent, label string) {
+	if l == nil || l.db == nil || len(events) == 0 {
+		return
+	}
+	if err := l.db.InsertRateEvents(events); err != nil {
+		logger.Warn("[ratelimit] could not persist %s (continuing in memory): %v", label, err)
+	}
 }
 
 // cryptoUnitInterval returns a uniform float64 in [0,1) using crypto/rand,
@@ -380,11 +445,14 @@ func (l *Limiter) ReserveWithCost(ctx context.Context, provider string, cost int
 	maxQueue := float64(rl.MaxQueueDelayMs)
 	jitterMs := float64(rl.JitterMs)
 
-	// 1. Circuit breaker.
+	// 1. Circuit breaker. An expired circuit is closed in memory AND on disk:
+	// circuit_open events are replayed on every restart, so leaving a stale
+	// open event in DuckDB would restore a penalty that already ended.
 	if openUntil, ok := l.circuits[provider]; ok && now < openUntil {
 		return denied(float64(openUntil-now), float64(openUntil), provider, limitHeader, ReasonCircuitOpen), nil
 	}
 	if _, ok := l.circuits[provider]; ok {
+		l.persistBestEffort([]storage.RateEvent{{TimestampMs: now, Provider: provider, Event: "circuit_close"}}, "circuit_close")
 		delete(l.circuits, provider)
 	}
 
@@ -536,6 +604,12 @@ func (l *Limiter) TryDispatchForRequest(provider, requestID string) (bool, float
 	if openUntil, ok := l.circuits[provider]; ok && now < float64(openUntil) {
 		logger.Warn("[ratelimit] NVIDIA API 429 — circuit still OPEN, blocked in-flight dispatch provider=%s until=%s — no request sent to NVIDIA", provider, iso(openUntil))
 		return false, float64(openUntil) - now, ReasonCircuitOpen
+	}
+	// Mirror ReserveWithCost: an expired circuit must also be closed on disk so
+	// a restart does not replay an open penalty that no longer applies.
+	if _, ok := l.circuits[provider]; ok {
+		l.persistBestEffort([]storage.RateEvent{{TimestampMs: int64(now), Provider: provider, Event: "circuit_close"}}, "circuit_close")
+		delete(l.circuits, provider)
 	}
 	start := now - float64(windowMS)
 	kept := make([]float64, 0, len(l.sent[provider])+1)

@@ -25,8 +25,8 @@ type ReservationResponse struct {
 	Headers    map[string]string `json:"headers,omitempty"`
 }
 
-// ThrowRateLimited builds the ProviderError thrown when the rate gate queue
-// is full.
+// ThrowRateLimited builds the local ProviderError returned when a rate gate
+// blocks an upstream dispatch or slot reservation.
 func ThrowRateLimited(reservation ReservationResponse, responseHeaders map[string]string) *apierror.Error {
 	headers := map[string]string{}
 	for k, v := range responseHeaders {
@@ -45,10 +45,21 @@ func ThrowRateLimited(reservation ReservationResponse, responseHeaders map[strin
 	if retryAfter != "" {
 		headers["Retry-After"] = retryAfter
 	}
+	message := "NVIDIA LOCAL rate limit reached. Retry after the indicated delay."
+	switch headers["X-RateLimit-Reason"] {
+	case "circuit_open":
+		message = "NVIDIA LOCAL circuit breaker is open after an upstream rate limit response. No request was sent; retry after the indicated delay."
+	case "queue_full":
+		message = "NVIDIA LOCAL rate limit queue is full. No request was sent; retry after the indicated delay."
+	case "quota_full", "upstream_ceiling":
+		message = "NVIDIA LOCAL request limit is reached. No request was sent; retry after the indicated delay."
+	case "concurrency_limit":
+		message = "NVIDIA LOCAL concurrency limit is reached. No request was sent; retry after the indicated delay."
+	}
 	return apierror.New(
 		"NVIDIA LOCAL rate gate denial — no request sent to NVIDIA API", 429,
 		"local_rate_limited",
-		"NVIDIA local rate limit queue is full. Retry after the indicated delay.",
+		message,
 		headers,
 	)
 }

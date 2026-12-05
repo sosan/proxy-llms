@@ -36,13 +36,10 @@ func (a *App) HandleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		utils.WriteAPIResponse(w, http.StatusBadRequest, false, nil, "Invalid model format. Expected \"provider/model\"", nil)
 		return
 	}
-	if providerName == "nvidia" {
-		_, resolveErr := config.ResolveModel(providerConfig, model)
-		if resolveErr != nil {
-			if id, found := a.dynamicNvidiaModel(r, model); found {
-				providerConfig = cloneProviderConfig(providerConfig)
-				providerConfig.Models[strings.TrimPrefix(model, "nvidia/")] = id
-			}
+	if _, resolveErr := config.ResolveModel(providerConfig, model); resolveErr != nil {
+		if id, found := a.dynamicProviderModel(providerName, model); found {
+			providerConfig = cloneProviderConfig(providerConfig)
+			providerConfig.Models[strings.TrimPrefix(model, providerName+"/")] = id
 		}
 	}
 	upstreamModel, err := config.ResolveModel(providerConfig, model)

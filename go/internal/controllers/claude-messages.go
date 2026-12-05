@@ -12,6 +12,7 @@ import (
 	"proxy-llms-go/internal/logger"
 	"proxy-llms-go/internal/metrics"
 	"proxy-llms-go/internal/providers"
+	"proxy-llms-go/internal/tracing"
 	"proxy-llms-go/internal/transformers"
 	"proxy-llms-go/internal/types"
 	"proxy-llms-go/internal/utils"
@@ -70,7 +71,7 @@ func (a *App) HandleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 	// Keep tools/tool_choice whenever the harness sent them. A model-level
 	// supportsToolCalling flag is metadata, not a reason to silently drop the
 	// client's tool definitions: NIM may still accept them for tool calls.
-	finalPayload := applyPayloadMiddlewares(generic, a.Cfg, format)
+	finalPayload := applyPayloadMiddlewares(generic, a.Cfg, format, a.compressStore)
 	provider, err := providers.GetProviderByName(a.Cfg, *providerDC, a.Limiter)
 	if err != nil {
 		writeClaudeError(w, err, nil)
@@ -88,6 +89,9 @@ func (a *App) HandleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 	isStream := transformed.Stream()
 	collector := metrics.NewCollector(a.Store, a.Cfg, requestID(), model, *providerDC, isStream, 0)
 	collector.OnMetrics = a.trackMetrics
+	collector.OnTrace = a.recordTrace
+	collector.ObserveInput(transformed)
+	r = r.WithContext(tracing.WithRequest(r.Context(), collector.Trace()))
 
 	endpoint := ""
 	if defaults, ok := config.ResolveModelDefaults(mappedModel); ok {
@@ -148,8 +152,14 @@ func (a *App) streamClaudeResponse(
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(upstream.StatusCode)
 	flusher, _ := w.(http.Flusher)
+	// Flush headers immediately so the client sees the 200 + SSE headers at
+	// once instead of waiting for the first upstream line.
+	if flusher != nil {
+		flusher.Flush()
+	}
 	scanner := bufio.NewScanner(upstream.Body)
 	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	scratch := make([]byte, 0, 64*1024) // reused per line: one Write, no per-line alloc
 	for scanner.Scan() {
 		line := scanner.Text()
 		collector.ProcessSSELine(line)
@@ -158,7 +168,7 @@ func (a *App) streamClaudeResponse(
 				_, _ = io.WriteString(w, event)
 			}
 		} else if format == "anthropic" {
-			_, _ = io.WriteString(w, line+"\n")
+			_, _ = w.Write(append(append(scratch[:0], line...), '\n'))
 		}
 		if flusher != nil {
 			flusher.Flush()

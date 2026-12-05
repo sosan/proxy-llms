@@ -298,6 +298,35 @@ func errorResponse(status int, headers map[string]string, body string) *http.Res
 	}
 }
 
+func TestMistralLargeTransformPayload(t *testing.T) {
+	p := NewNvidiaProvider("key", "https://example.test/v1", nil)
+	out, err := p.TransformRequest(types.Payload{
+		"model":            "nvidia/mistralai/mistral-large-4-1t-a52b",
+		"messages":         []any{map[string]any{"role": "user", "content": "hi"}},
+		"temperature":      1,      // forced back to 0 for deterministic code output
+		"top_p":            0.7,    // forced back to 1
+		"reasoning_effort": "none", // forced back to high
+	}, config.ProviderConfigs["nvidia"])
+	if err != nil {
+		t.Fatalf("TransformRequest: %v", err)
+	}
+	if got, _ := asFloat64(out["temperature"]); got != 0 {
+		t.Fatalf("temperature=%v want 0", got)
+	}
+	if got, _ := asFloat64(out["top_p"]); got != 1 {
+		t.Fatalf("top_p=%v want 1", got)
+	}
+	if got, _ := asFloat64(out["max_tokens"]); got != 16384 {
+		t.Fatalf("max_tokens=%v want 16384", got)
+	}
+	if got := out["reasoning_effort"]; got != "high" {
+		t.Fatalf("reasoning_effort=%v want high", got)
+	}
+	if _, ok := out["chat_template_kwargs"]; ok {
+		t.Fatal("chat_template_kwargs.enable_thinking is ignored by this model")
+	}
+}
+
 func TestCreateUpstreamError(t *testing.T) {
 	p := NewNvidiaProvider("key", "https://example.test/v1", nil)
 
@@ -483,6 +512,28 @@ func TestNvidia429UpstreamHeaders(t *testing.T) {
 	}
 	if pe.ResponseHeaders["Retry-After"] != "90" || pe.ResponseHeaders["RateLimit-Reset"] == "" {
 		t.Fatalf("headers = %v", pe.ResponseHeaders)
+	}
+}
+
+func TestNvidia429AdvertisesCircuitCooldown(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprint(w, `{"status":429,"title":"Too Many Requests"}`)
+	}))
+	defer server.Close()
+
+	l := ratelimit.New(types.Config{NIMCircuitTTLms: 90_000})
+	p := NewNvidiaProvider("key", server.URL, l)
+	_, err := p.MakeRequest(context.Background(), "/chat/completions", types.Payload{"model": "m"}, "openai")
+	pe := providerErr(t, err)
+	if got := pe.ResponseHeaders["Retry-After"]; got != "90" {
+		t.Fatalf("Retry-After=%q want the 90s circuit TTL", got)
+	}
+	if !strings.Contains(pe.PublicMessage, "cooldown for 90 seconds") {
+		t.Fatalf("client message does not state the cooldown: %q", pe.PublicMessage)
+	}
+	if !l.Status("nvidia").CircuitBreaker.Open {
+		t.Fatal("429 must open the local circuit")
 	}
 }
 
@@ -702,6 +753,79 @@ func TestAcquireSlotWaitsInsteadOfDenying(t *testing.T) {
 	}
 	if waited <= 0 {
 		t.Fatal("expected the request to wait for the slot to free")
+	}
+}
+
+func TestAcquireSlotWaitsForScheduledSlot(t *testing.T) {
+	now := int64(1700000000000)
+	l := ratelimit.New(types.Config{
+		NVMaxRequestsPerMinute: "32",
+		NIMSlotDelayMs:         2500,
+		NIMMaxQueueDelayMs:     60_000,
+	})
+	l.SetClockForTest(func() int64 { return now })
+	p := NewNvidiaProvider("key", "https://example.test/v1", l)
+
+	// The first slot is scheduled for now: no wait is needed.
+	firstWaits := 0.0
+	if _, err := p.ensureCooldownWithCost(context.Background(), "req-1", 1, func(_ context.Context, ms float64) error {
+		firstWaits += ms
+		return nil
+	}); err != nil {
+		t.Fatalf("first slot: %v", err)
+	}
+	// Only the configured jitter (<300ms) may apply to the first slot.
+	if firstWaits >= 300 {
+		t.Fatalf("first slot should not wait beyond jitter, waited %.0fms", firstWaits)
+	}
+
+	// The next slot is scheduled 2500ms later. The wait must happen before the
+	// request is handed to TryDispatch, otherwise a burst leaves at once and
+	// NVIDIA answers with a punitive 429.
+	secondWaits := 0.0
+	_, err := p.ensureCooldownWithCost(context.Background(), "req-2", 1, func(_ context.Context, ms float64) error {
+		secondWaits += ms
+		now += int64(ms)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("second slot: %v", err)
+	}
+	if secondWaits < 2000 {
+		t.Fatalf("scheduled slot delay not honoured: waited %.0fms", secondWaits)
+	}
+}
+
+func TestAcquireSlotReleasesLeaseWhenScheduledWaitCancelled(t *testing.T) {
+	now := int64(1700000000000)
+	l := ratelimit.New(types.Config{
+		NVMaxRequestsPerMinute: "32",
+		NIMSlotDelayMs:         2500,
+		NIMMaxQueueDelayMs:     60_000,
+	})
+	l.SetClockForTest(func() int64 { return now })
+	p := NewNvidiaProvider("key", "https://example.test/v1", l)
+	if _, err := p.ensureCooldownWithCost(context.Background(), "req-1", 1, func(context.Context, float64) error { return nil }); err != nil {
+		t.Fatalf("first slot: %v", err)
+	}
+	if got := l.DebugSnapshot("nvidia").Inflight; got != 1 {
+		t.Fatalf("inflight after first slot=%d want 1", got)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err := p.ensureCooldownWithCost(ctx, "req-2", 1, func(ctx context.Context, ms float64) error {
+		cancel()
+		return ctx.Err()
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation error, got %v", err)
+	}
+	if got := l.DebugSnapshot("nvidia").Inflight; got != 1 {
+		t.Fatalf("lease leaked after cancelled wait: inflight=%d want 1", got)
+	}
+	if got := l.DebugSnapshot("nvidia").Used; got != 1 {
+		t.Fatalf("slots not refunded after cancelled wait: used=%d want 1", got)
 	}
 }
 

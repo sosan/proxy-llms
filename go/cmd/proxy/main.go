@@ -8,10 +8,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -82,10 +82,30 @@ func tuiOptions(port string, opts cliOptions) tui.Options {
 	return tui.Options{BaseURL: base, Provider: provider, Interval: interval}
 }
 
+// fatalf writes the reason to the terminal AND to the rotating log before
+// exiting. log.Fatalf would only write to fd 2, which CaptureStderr redirects
+// to the log file, leaving the terminal with no clue about the failure.
+func fatalf(format string, args ...any) {
+	logger.Error("FATAL: "+format, args...)
+	logger.ReleaseStderrCapture()
+	os.Exit(1)
+}
+
 func main() {
+	defer func() {
+		if rec := recover(); rec != nil {
+			logger.Error("PANIC: %v", rec)
+			logger.Error("stack: %s", debug.Stack())
+			// Restore fd 2 so the Go runtime also prints the panic on the
+			// terminal; the stack is already safely on disk via logger.Error.
+			logger.ReleaseStderrCapture()
+			panic(rec)
+		}
+	}()
+
 	opts, err := parseArgs(os.Args[1:])
 	if err != nil {
-		log.Fatalf("invalid arguments: %v", err)
+		fatalf("invalid arguments: %v", err)
 	}
 
 	if opts.command == "embedded" {
@@ -114,7 +134,7 @@ func main() {
 	// "tui" monitors an already-running proxy without starting a new server.
 	if opts.command == "tui" {
 		if err := tui.Run(context.Background(), tuiOptions(port, opts)); err != nil {
-			log.Fatalf("tui: %v", err)
+			fatalf("tui: %v", err)
 		}
 		return
 	}
@@ -134,7 +154,7 @@ func main() {
 	}
 	app, err := controllers.NewPersistent(cfg)
 	if err != nil {
-		log.Fatalf("persistent database: %v", err)
+		fatalf("persistent database: %v", err)
 	}
 	defer app.Close()
 	server := &http.Server{
@@ -146,7 +166,7 @@ func main() {
 	if opts.noTUI {
 		logger.Notice("Go proxy listening on %s (sin TUI)", server.Addr)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("server error: %v", err)
+			fatalf("server error: %v", err)
 		}
 		return
 	}
@@ -164,7 +184,7 @@ func main() {
 		select {
 		case serveErr := <-errCh:
 			if serveErr != nil && serveErr != http.ErrServerClosed {
-				log.Fatalf("server error: %v", serveErr)
+				fatalf("server error: %v", serveErr)
 			}
 		case <-sigCtx.Done():
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -180,7 +200,7 @@ func main() {
 	select {
 	case err := <-errCh:
 		if err != nil && err != http.ErrServerClosed {
-			log.Printf("server error: %v", err)
+			logger.Warn("server error: %v", err)
 		}
 	default:
 	}

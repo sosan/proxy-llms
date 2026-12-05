@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"proxy-llms-go/internal/compress"
 	"proxy-llms-go/internal/embeddings"
 	"proxy-llms-go/internal/logger"
 	"proxy-llms-go/internal/metrics"
@@ -22,6 +23,7 @@ import (
 	"proxy-llms-go/internal/processor"
 	"proxy-llms-go/internal/ratelimit"
 	"proxy-llms-go/internal/storage"
+	"proxy-llms-go/internal/tracing"
 	"proxy-llms-go/internal/types"
 	"proxy-llms-go/internal/utils"
 )
@@ -29,15 +31,15 @@ import (
 // App holds the shared runtime dependencies (the in-memory replacements for
 // the Cloudflare bindings).
 type App struct {
-	Cfg                   types.Config
-	Store                 *metrics.Store
-	Limiter               *ratelimit.Limiter
-	Proc                  *processor.Manager
-	DB                    *storage.DB
-	embedBatch            *embeddings.Batcher
-	modelsMu              sync.Mutex
-	nvidiaModels          map[string]time.Time
-	nvidiaModelsRefreshed time.Time
+	Cfg           types.Config
+	Store         *metrics.Store
+	Limiter       *ratelimit.Limiter
+	Proc          *processor.Manager
+	DB            *storage.DB
+	embedBatch    *embeddings.Batcher
+	catalogMu     sync.Mutex
+	catalogs      map[string]catalogEntry
+	compressStore *compress.CcrStore
 
 	// lastContext is the token estimate of the most recent request, shown by
 	// /debug/slots and the TUI.
@@ -45,6 +47,8 @@ type App struct {
 	// lastMetrics is the recorded metrics of the most recent request, shown
 	// by /debug/slots and the TUI for performance comparison.
 	lastMetrics atomic.Pointer[types.RequestMetrics]
+	traceMu     sync.RWMutex
+	traces      []tracing.Record
 }
 
 // trackMetrics records the latest request metrics for /debug/slots and the TUI.
@@ -52,6 +56,80 @@ func (a *App) trackMetrics(m types.RequestMetrics) { a.lastMetrics.Store(&m) }
 
 // LastMetrics returns the metrics of the most recent request, or nil.
 func (a *App) LastMetrics() *types.RequestMetrics { return a.lastMetrics.Load() }
+
+func (a *App) recordTrace(trace tracing.Record) {
+	if trace.RequestID == "" {
+		return
+	}
+	a.traceMu.Lock()
+	for i := len(a.traces) - 1; i >= 0 && trace.ParentRequestID == ""; i-- {
+		if tracesShareToolCall(a.traces[i], trace) {
+			trace.ParentRequestID = a.traces[i].RequestID
+		}
+	}
+	a.traces = append(a.traces, trace)
+	// A client can submit a tool result before the parent stream has fully
+	// flushed its [DONE] marker. Back-link those child prompts when the parent
+	// trace arrives a moment later.
+	for i := range a.traces {
+		if a.traces[i].RequestID == trace.RequestID || a.traces[i].ParentRequestID != "" {
+			continue
+		}
+		if tracesShareToolCall(trace, a.traces[i]) {
+			a.traces[i].ParentRequestID = trace.RequestID
+			if a.DB != nil {
+				if err := a.DB.InsertTrace(a.traces[i]); err != nil {
+					logger.Error("[trace] could not update parent link requestId=%s: %v", a.traces[i].RequestID, err)
+				}
+			}
+		}
+	}
+	if a.DB != nil {
+		if err := a.DB.InsertTrace(trace); err != nil {
+			logger.Error("[trace] could not persist requestId=%s: %v", trace.RequestID, err)
+		}
+	}
+	if len(a.traces) > 1000 {
+		copy(a.traces, a.traces[len(a.traces)-1000:])
+		a.traces = a.traces[:1000]
+	}
+	a.traceMu.Unlock()
+	logger.Info("[trace] prompt=%s parent=%s provider=%s model=%s status=%d attempts=%d slots=request:%d,tool_result:%d,tool_call:%d finish=%s error=%s",
+		trace.RequestID, trace.ParentRequestID, trace.Provider, trace.Model, trace.Status, len(trace.Attempts),
+		trace.Slots.Request, trace.Slots.ToolResult, trace.Slots.ToolCall,
+		trace.FinishReason, trace.Error)
+}
+
+func tracesShareToolCall(parent, child tracing.Record) bool {
+	for _, result := range child.InputToolResult {
+		if result.ID == "" {
+			continue
+		}
+		for _, call := range parent.OutputToolCall {
+			if call.ID == result.ID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (a *App) RecentTraces(limit int) []tracing.Record {
+	if a == nil || limit <= 0 {
+		return []tracing.Record{}
+	}
+	a.traceMu.RLock()
+	defer a.traceMu.RUnlock()
+	start := len(a.traces) - limit
+	if start < 0 {
+		start = 0
+	}
+	out := append([]tracing.Record(nil), a.traces[start:]...)
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
+}
 
 // New builds an App from configuration.
 func New(cfg types.Config) *App {
@@ -89,7 +167,17 @@ func newApp(cfg types.Config, db *storage.DB) (*App, error) {
 		return nil, err
 	}
 	app := &App{Cfg: cfg, Store: store, Limiter: limiter, Proc: processor.New(cfg, limiter), DB: db,
-		embedBatch: embeddings.NewBatcher(8*time.Millisecond, 64), nvidiaModels: make(map[string]time.Time)}
+		embedBatch: embeddings.NewBatcher(8*time.Millisecond, 64), catalogs: make(map[string]catalogEntry), compressStore: compress.NewCcrStore()}
+	if db != nil {
+		traces, err := db.LoadTraces(1000)
+		if err != nil {
+			return nil, fmt.Errorf("load request traces from DuckDB: %w", err)
+		}
+		for i, j := 0, len(traces)-1; i < j; i, j = i+1, j-1 {
+			traces[i], traces[j] = traces[j], traces[i]
+		}
+		app.traces = traces
+	}
 	if latest := store.Latest(); latest != nil {
 		app.trackMetrics(*latest)
 	}

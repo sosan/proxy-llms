@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"proxy-llms-go/internal/apierror"
 	"proxy-llms-go/internal/logger"
 	"proxy-llms-go/internal/ratelimit"
+	"proxy-llms-go/internal/tracing"
 	"proxy-llms-go/internal/types"
 	"proxy-llms-go/internal/utils"
 )
@@ -22,6 +24,12 @@ import (
 type NvidiaProvider struct {
 	BaseProvider
 }
+
+// NVIDIA redirects must not be followed transparently: each outbound request
+// needs its own rate-limit dispatch admission and log entry.
+var nvidiaHTTPClient = &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}}
 
 func NewNvidiaProvider(apiKey, baseURL string, limiter *ratelimit.Limiter) *NvidiaProvider {
 	return &NvidiaProvider{BaseProvider: BaseProvider{
@@ -68,6 +76,43 @@ func nvidiaRetryableRequest(e *apierror.Error) bool {
 	return false
 }
 
+// nvidiaResponseDiagnostics retains only response headers useful for
+// investigating throttling and upstream request correlation. In particular,
+// it never records cookies, authentication headers, or arbitrary headers.
+func nvidiaResponseDiagnostics(headers http.Header) map[string]string {
+	out := make(map[string]string)
+	for name, values := range headers {
+		lower := strings.ToLower(http.CanonicalHeaderKey(name))
+		keep := strings.Contains(lower, "request-id") || strings.Contains(lower, "request_id") ||
+			strings.Contains(lower, "retry-after") || strings.Contains(lower, "ratelimit") ||
+			strings.Contains(lower, "rate-limit") || lower == "x-envoy-ratelimited" || lower == "server-timing"
+		if !keep || len(values) == 0 {
+			continue
+		}
+		value := strings.TrimSpace(strings.Join(values, ", "))
+		value = strings.NewReplacer("\r", " ", "\n", " ").Replace(value)
+		if len(value) > 256 {
+			value = value[:256] + "…"
+		}
+		out[http.CanonicalHeaderKey(name)] = value
+	}
+	return out
+}
+
+func formatNvidiaDiagnostics(headers http.Header) string {
+	diagnostics := nvidiaResponseDiagnostics(headers)
+	keys := make([]string, 0, len(diagnostics))
+	for key := range diagnostics {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		parts = append(parts, key+"="+diagnostics[key])
+	}
+	return strings.Join(parts, ",")
+}
+
 // dispatchDenied builds the local 429 returned when the hard upstream
 // ceiling (or a freshly opened circuit) blocks a real HTTP call. Each retry
 // attempt passes through TryDispatch, so retries cannot exceed NIM's 40/min.
@@ -105,7 +150,7 @@ func nvidiaNetworkError(err error) *apierror.Error {
 // MakeRequest resolves the rate gate once (outside the retry loop) and
 // forwards a sanitized payload to NVIDIA.
 func (p *NvidiaProvider) MakeRequest(ctx context.Context, endpoint string, payload types.Payload, format string) (any, error) {
-	requestID := newRequestID()
+	requestID := tracing.RequestID(ctx, newRequestID())
 	uri := p.baseURL + endpoint
 	sanitized := SanitizeNvidiaPayload(payload)
 
@@ -121,12 +166,14 @@ func (p *NvidiaProvider) MakeRequest(ctx context.Context, endpoint string, paylo
 		return nil, err
 	}
 
+	attempt := 0
 	return ExecuteWithRetry(ctx, requestID, func() (any, error) {
-		return p.doRequest(ctx, requestID, uri, sanitized, token)
+		attempt++
+		return p.doRequest(ctx, requestID, uri, sanitized, token, attempt)
 	}, nvidiaRetryableRequest, providerConfigRateLimit(p.Name()))
 }
 
-func (p *NvidiaProvider) doRequest(ctx context.Context, requestID, uri string, payload types.Payload, token string) (any, error) {
+func (p *NvidiaProvider) doRequest(ctx context.Context, requestID, uri string, payload types.Payload, token string, attempt int) (any, error) {
 	// Mirrors the TypeScript finally block: release the lease after every
 	// attempt (there is no outer release in makeRequest).
 	defer p.releaseCooldown(token)
@@ -148,26 +195,32 @@ func (p *NvidiaProvider) doRequest(ctx context.Context, requestID, uri string, p
 			return nil, p.dispatchDenied(delayMs, reason)
 		}
 	}
-	resp, err := httpClient.Do(req)
+	trace := tracing.FromContext(ctx)
+	trace.AttemptStarted(attempt)
+	resp, err := nvidiaHTTPClient.Do(req)
 	if err != nil {
 		if scope.ctx.Err() != nil {
+			trace.AttemptFinished(attempt, 0, "upstream_timeout", nil)
 			logger.Error("[%s] ✘ Timeout — NVIDIA did not respond in time", requestID)
 			return nil, nvidiaTimeoutError()
 		}
+		trace.AttemptFinished(attempt, 0, "upstream_network_error", nil)
 		logger.Error("[%s] ✘ Network error: %v", requestID, err)
 		return nil, nvidiaNetworkError(err)
 	}
 	defer resp.Body.Close()
 	scope.clear() // timeout only covers headers, as in the TS implementation
+	diagnostics := nvidiaResponseDiagnostics(resp.Header)
+	trace.AttemptFinished(attempt, resp.StatusCode, upstreamStatusError(resp.StatusCode), diagnostics)
 
-	logger.Info("[%s] ← Response received status=%d contentType=%s", requestID, resp.StatusCode, resp.Header.Get("Content-Type"))
+	logger.Info("[%s] ← Response received status=%d contentType=%s upstreamDiagnostics=%q", requestID, resp.StatusCode, resp.Header.Get("Content-Type"), formatNvidiaDiagnostics(resp.Header))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errorBody := p.ReadErrorBody(resp)
-		logger.Error("[%s] ✘ Server error status=%d retryAfter=%s body=%s", requestID, resp.StatusCode, resp.Header.Get("Retry-After"), jsonString(errorBody))
+		logger.Error("[%s] ✘ Server error status=%d retryAfter=%s upstreamDiagnostics=%q body=%s", requestID, resp.StatusCode, resp.Header.Get("Retry-After"), formatNvidiaDiagnostics(resp.Header), jsonString(errorBody))
 		if resp.StatusCode == 429 {
 			p.openCircuit()
 		}
-		return nil, WithRateLimitHeaders(p.CreateUpstreamError(resp, errorBody, p.Name()), p.Name())
+		return nil, p.rateLimitedError(resp, errorBody)
 	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
@@ -211,7 +264,7 @@ func (p *NvidiaProvider) doRequest(ctx context.Context, requestID, uri string, p
 // MakeStreamRequest returns the upstream SSE response without reading its
 // body. The lease is released as soon as headers are available.
 func (p *NvidiaProvider) MakeStreamRequest(ctx context.Context, endpoint string, payload types.Payload) (*http.Response, error) {
-	requestID := newRequestID()
+	requestID := tracing.RequestID(ctx, newRequestID())
 	uri := p.baseURL + endpoint
 	sanitized := SanitizeNvidiaPayload(payload)
 
@@ -224,12 +277,14 @@ func (p *NvidiaProvider) MakeStreamRequest(ctx context.Context, endpoint string,
 		return nil, err
 	}
 
+	attempt := 0
 	return ExecuteWithRetry(ctx, requestID, func() (*http.Response, error) {
-		return p.doStreamRequest(ctx, requestID, uri, sanitized, token)
+		attempt++
+		return p.doStreamRequest(ctx, requestID, uri, sanitized, token, attempt)
 	}, nvidiaRetryableStream, providerConfigRateLimit(p.Name()))
 }
 
-func (p *NvidiaProvider) doStreamRequest(ctx context.Context, requestID, uri string, payload types.Payload, token string) (*http.Response, error) {
+func (p *NvidiaProvider) doStreamRequest(ctx context.Context, requestID, uri string, payload types.Payload, token string, attempt int) (*http.Response, error) {
 	released := false
 	release := func() {
 		if !released {
@@ -258,28 +313,34 @@ func (p *NvidiaProvider) doStreamRequest(ctx context.Context, requestID, uri str
 			return nil, p.dispatchDenied(delayMs, reason)
 		}
 	}
-	resp, err := httpClient.Do(req)
+	trace := tracing.FromContext(ctx)
+	trace.AttemptStarted(attempt)
+	resp, err := nvidiaHTTPClient.Do(req)
 	if err != nil {
 		scope.close()
 		release()
 		if scope.ctx.Err() != nil {
+			trace.AttemptFinished(attempt, 0, "upstream_timeout", nil)
 			logger.Error("[%s] ✘ Timeout — NVIDIA did not respond in time", requestID)
 			return nil, nvidiaTimeoutError()
 		}
+		trace.AttemptFinished(attempt, 0, "upstream_network_error", nil)
 		logger.Error("[%s] ✘ Network error: %v", requestID, err)
 		return nil, nvidiaNetworkError(err)
 	}
 	scope.clear()
+	diagnostics := nvidiaResponseDiagnostics(resp.Header)
+	trace.AttemptFinished(attempt, resp.StatusCode, upstreamStatusError(resp.StatusCode), diagnostics)
 
-	logger.Info("[%s] ← Upstream response status=%d contentType=%s", requestID, resp.StatusCode, resp.Header.Get("Content-Type"))
+	logger.Info("[%s] ← Upstream response status=%d contentType=%s upstreamDiagnostics=%q", requestID, resp.StatusCode, resp.Header.Get("Content-Type"), formatNvidiaDiagnostics(resp.Header))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errorBody := p.ReadErrorBody(resp)
-		logger.Error("[%s] ✘ Upstream error status=%d retryAfter=%s body=%s", requestID, resp.StatusCode, resp.Header.Get("Retry-After"), jsonString(errorBody))
+		logger.Error("[%s] ✘ Upstream error status=%d retryAfter=%s upstreamDiagnostics=%q body=%s", requestID, resp.StatusCode, resp.Header.Get("Retry-After"), formatNvidiaDiagnostics(resp.Header), jsonString(errorBody))
 		if resp.StatusCode == 429 {
 			p.openCircuit()
 		}
 		release()
-		return nil, WithRateLimitHeaders(p.CreateUpstreamError(resp, errorBody, p.Name()), p.Name())
+		return nil, p.rateLimitedError(resp, errorBody)
 	}
 
 	release()
@@ -288,6 +349,13 @@ func (p *NvidiaProvider) doStreamRequest(ctx context.Context, requestID, uri str
 	// EOF (or on Close), without buffering the stream.
 	resp.Body = newToolCallCountingBody(resp.Body, p.limiter, p.Name())
 	return resp, nil
+}
+
+func upstreamStatusError(status int) string {
+	if status < 400 {
+		return ""
+	}
+	return fmt.Sprintf("upstream_http_%d", status)
 }
 
 func (p *NvidiaProvider) chargeToolCalls(count int) {
@@ -302,13 +370,47 @@ func (p *NvidiaProvider) chargeToolCalls(count int) {
 // NVIDIA than the local ceiling allows. A real upstream 429 (circuit_open)
 // is never waited on — NIM's 40-minute penalty cannot be shortened by
 // queueing, so that denial is returned immediately.
+//
+// An admitted reservation is scheduled in the future by ReserveWithCost
+// (NIM_SLOT_DELAY_MS), so the caller must also wait for that instant before
+// dispatching. TryDispatch only counts requests inside a 60s window and does
+// not space them; without this wait several admitted requests leave in the
+// same millisecond and NVIDIA answers with a punitive 429.
 func (p *NvidiaProvider) acquireSlotWithWait(ctx context.Context, requestID string, cost int, sleep func(context.Context, float64) error) (ratelimit.Reservation, error) {
 	maxWait := p.limiter.MaxQueueDelayMs(p.Name())
 	start := time.Now()
 	for {
 		res, err := p.limiter.ReserveWithCost(ctx, p.Name(), cost)
-		if err != nil || res.Allowed || res.Reason == ratelimit.ReasonCircuitOpen {
+		if err != nil || res.Reason == ratelimit.ReasonCircuitOpen {
 			return res, err
+		}
+		if res.Allowed {
+			remaining := float64(maxWait) - float64(time.Since(start).Milliseconds())
+			if res.DelayMs > 0 {
+				if res.DelayMs > remaining {
+					// Dispatching now would collapse onto the previous slot and
+					// recreate the burst. Deny locally instead of waiting past
+					// the configured budget.
+					p.limiter.RefundReservation(p.Name(), res.Token, res.ScheduledAt, cost)
+					headers := make(map[string]string, len(res.Headers)+1)
+					for k, v := range res.Headers {
+						headers[k] = v
+					}
+					headers["X-RateLimit-Reason"] = ratelimit.ReasonQueueFull
+					retryAfter := res.RetryAfter
+					if retryAfter == "" {
+						retryAfter = strconv.FormatInt(int64(math.Ceil(res.DelayMs/1000)), 10)
+					}
+					return ratelimit.Reservation{}, utils.ThrowRateLimited(
+						utils.ReservationResponse{Granted: false, RetryAfter: retryAfter, Headers: headers}, nil)
+				}
+				logger.Info("[%s] waiting %.0fms for scheduled NIM slot", requestID, res.DelayMs)
+				if err := sleep(ctx, res.DelayMs); err != nil {
+					p.limiter.RefundReservation(p.Name(), res.Token, res.ScheduledAt, cost)
+					return ratelimit.Reservation{}, err
+				}
+			}
+			return res, nil
 		}
 		remaining := float64(maxWait) - float64(time.Since(start).Milliseconds())
 		if remaining <= 0 {
@@ -382,4 +484,29 @@ func (p *NvidiaProvider) openCircuit() {
 		return
 	}
 	p.limiter.OpenCircuit(p.Name(), p.limiter.CircuitTTL(p.Name()))
+}
+
+// rateLimitedError builds the 429 returned to the client. NVIDIA's generic
+// problem+json body carries no Retry-After, so CreateUpstreamError would
+// advertise 60s while the local circuit actually holds for NIM_CIRCUIT_TTL_MS.
+// Advertising the real cooldown prevents clients from retrying during it and
+// arriving in a burst the moment it expires.
+func (p *NvidiaProvider) rateLimitedError(resp *http.Response, errorBody any) *apierror.Error {
+	err := p.CreateUpstreamError(resp, errorBody, p.Name())
+	if p.limiter == nil {
+		return WithRateLimitHeaders(err, p.Name())
+	}
+	ttlSeconds := p.limiter.CircuitTTL(p.Name()) / 1000
+	if ttlSeconds <= 0 {
+		return WithRateLimitHeaders(err, p.Name())
+	}
+	headers := make(map[string]string, len(err.ResponseHeaders)+1)
+	for k, v := range err.ResponseHeaders {
+		headers[k] = v
+	}
+	headers["Retry-After"] = strconv.FormatInt(ttlSeconds, 10)
+	err.ResponseHeaders = headers
+	err.PublicMessage = fmt.Sprintf(
+		"NVIDIA rate limit reached. The proxy is in cooldown for %d seconds; do not retry until then.", ttlSeconds)
+	return WithRateLimitHeaders(err, p.Name())
 }

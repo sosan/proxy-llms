@@ -21,6 +21,10 @@ TypeScript original se conserva intacto.
 - En modelos DeepSeek de NVIDIA se acepta `reasoning_effort` y el campo
   `thinking` booleano o `{ "type": "enabled" | "disabled" }`; se traduce a
   `chat_template_kwargs.thinking` para NIM.
+- `mistralai/mistral-large-4-1t-a52b` usa `reasoning_effort: "high"` (es el
+  único interruptor que honra; `chat_template_kwargs.enable_thinking` se
+  ignora), `temperature: 0` y `top_p: 1` para respuestas deterministas de
+  código, con `max_tokens: 16384` porque el presupuesto incluye el razonamiento.
 
 ## Ejecutar
 
@@ -34,6 +38,14 @@ go vet ./...
 
 Por defecto el arranque muestra el TUI en la misma consola mientras el proxy
 atiende peticiones. `--notui` lo desactiva para systemd/Docker.
+
+`scripts/run.sh` comprueba antes de lanzar si ya hay un `proxy-llms` en marcha:
+DuckDB solo admite un proceso por archivo, así que imprime el PID y el comando
+para matar y sale con error en vez de dejar que el arranque muera por un lock.
+Define `SKIP_RUNNING_CHECK=1` si necesitas dos instancias con distinto
+`DUCKDB_PATH` y `PORT`. Los fallos de arranque se muestran en la terminal como
+`[ERROR] FATAL: <motivo>` (y también en el log en disco); los panics del
+goroutine principal añaden el stack.
 
 ### Build con variables embebidas y lanzamiento
 
@@ -115,10 +127,25 @@ distintos de `0600`, el proxy emite una advertencia.
 La implementación Go guarda métricas y eventos del rate limiter en DuckDB,
 por defecto en el archivo `data/proxy-llms.duckdb` (`DUCKDB_PATH`). Al reiniciar
 restaura el historial de métricas reciente, los slots aún dentro de su ventana
-de 60 s, los despachos reales a NVIDIA y cualquier circuito abierto que siga
-vigente. Los leases de concurrencia no se restauran porque las peticiones en
-curso no pueden reanudarse después de un crash. Mantén `DUCKDB_PATH` en
-almacenamiento persistente si ejecutas el proxy en un contenedor.
+de 60 s (incluidos los programados en el futuro por `NIM_SLOT_DELAY_MS`, de modo
+que el espaciado sobrevive al reinicio), los despachos reales a NVIDIA y
+cualquier circuito abierto que siga vigente. Cuando un circuito vence por tiempo
+se escribe también un `circuit_close`, para que un reinicio no herede una
+penalización que ya terminó. Si un cliente cancela mientras su request espera el
+slot programado, se liberan el lease y los slots y se escribe un `slot_refund`
+para que el reinicio no vuelva a cobrar esa request cancelada. Los leases de
+concurrencia no se restauran porque las peticiones en curso no pueden
+reanudarse después de un crash. Mantén `DUCKDB_PATH` en almacenamiento
+persistente si ejecutas el proxy en un contenedor.
+
+También persiste hasta 1000 trazas recientes de prompts. Cada una enlaza su ID
+con los intentos upstream y sus status, los `tool_call` generados y los
+`tool_result` recibidos, además del coste por tipo de slot. Cuando un
+`tool_result` coincide con un `tool_call` anterior, la traza muestra el prompt
+de origen. No se guardan prompts, argumentos de herramientas, contenido de
+resultados ni claves. En el TUI pulsa `t` para alternar el panel derecho entre
+SLOTS y el árbol TRAZAS; los IDs de prompt coinciden con las líneas `[trace]`,
+`[ratelimit] dispatch` y `[metrics]` del log.
 
 El backend anterior usaba chDB y guardaba sus datos bajo `data/chdb`. Esos
 archivos se conservan al migrar, pero no se pueden abrir directamente con
@@ -208,17 +235,28 @@ ensuciar ni el panel ni el archivo).
   - bloqueo de la **API de NVIDIA** (429 real) → `[ratelimit] NVIDIA API 429 — circuit OPEN provider=nvidia ttlMs=2400000 until=... (no more requests to NVIDIA until then)`; el access log añade `[NVIDIA API 429 — denied by NVIDIA API]`, el código es `upstream_rate_limited` y la métrica `err=NVIDIA_API_429(denied by NVIDIA API)`. Color **rojo claro** (`210`).
   - Los archivos de log llevan el texto (sin códigos ANSI); el color se aplica al renderizar el TUI.
 - **Streams**: inicio/fin en `DEBUG` (`[stream] start/end requestId=...`);
-  stream inactivo abortado → `WARN` + evento `stream_idle_timeout`.
+  stream inactivo abortado → `WARN` + evento `stream_idle_timeout`. Si NIM
+  devuelve `200` pero cierra sin producir ni un delta de contenido (`chunks=0`,
+  típico tras ~5 min), el proxy **reintenta una vez** antes de escribir el
+  evento de error al cliente: `WARN [stream] id=... empty upstream stream (no
+  content), retrying once`. El cliente ve un único stream continuo.
 - **Métricas por request** (INFO, visible con `DEBUG=true` y siempre en el
-  panel de logs del TUI), una
-  línea ordenada comparable con el bloque `[METRICS]` de la versión TS:
-  `[metrics] id=... model=... provider=... status=200 stream=true max_tokens=32768 ttft=434ms gen=2214ms total=2650ms prompt=0 completion=93 tok/s=42.01 finish=length chunks=33 chars=373`.
+  panel de logs del TUI), una línea comparable con el bloque `[METRICS]` de la
+  versión TS, ampliada con diagnóstico de streams:
+  `[metrics] id=... model=... provider=... status=200 stream=true max_tokens=32768 ttft=434ms gen=2214ms total=2650ms prompt=0 completion=93 tok/s=42.01 finish=length chunks=33 chars=373 first_content=500ms gap=120ms upstream=2214ms retries=0 eof=done upstream_id=<X-Request-Id>`.
+  Todos esos campos se persisten en DuckDB (`stream_chunks`, `stream_chars`,
+  `stream_retries`, `first_content_ms`, `max_gap_ms`, `upstream_ms`, `eof_kind`,
+  `upstream_request_id`); las bases antiguas se migran automáticamente al
+  abrir, sin pérdida de filas. `first_content_ms` mide hasta el primer delta
+  con contenido (no hasta el primer `data:`), y `max_gap_ms` la pausa mayor
+  entre deltas: sirven para distinguir un modelo lento de un stream vacío.
   En streams, los hitos van en `DEBUG` como en la versión TS:
   `[stream] first SSE data chunk received (requestId=...)`,
   `[stream] finish_reason=tool_calls (requestId=...)`,
   `[stream] [DONE] received (requestId=...)`.
-  Si un stream termina sin `finish_reason` (el cliente reintentará), se añade
-  `WARN [stream] id=... ended without finish_reason (client will retry)`.
+  Si un stream termina sin `finish_reason` se añade
+  `WARN [stream] id=... ended without finish_reason (error=<tipo>)`, incluso
+  cuando ya traía un error (`incomplete_stream`, `local_rate_limited`).
   El último request también sale en `GET /debug/slots` (campo `lastRequest`)
   y en el panel derecho del TUI como línea `último: ...`.
 - **Pánico**: `Application Error: ... | MÉTODO /ruta/redactada from <ip>` + stack trace.
@@ -302,17 +340,22 @@ Cada petición HTTP consume un slot. Además:
 
 Así un ciclo herramienta→resultado cuesta 3 slots (respuesta + tool call +
 tool result) en lugar de 2, dejando margen antes de llegar a los 40/min reales.
-El circuit breaker solo se abre cuando NIM devuelve 429; `Retry-After` se
-propaga al cliente y el harness no necesita interpretarlo para evitar la
-sobrecarga porque el gate local ya la evita.
+El circuit breaker solo se abre cuando NIM devuelve 429. El 429 que recibe el
+cliente anuncia `Retry-After: 2400` (el `NIM_CIRCUIT_TTL_MS` completo), porque
+la respuesta genérica de NIM no trae cabecera y el default anterior era 60 s:
+los clientes reintentaban al minuto y llegaban en ráfaga justo al vencer el
+plazo. Durante el cooldown las denegaciones locales devuelven el **tiempo
+restante** en `Retry-After`, así que un cliente que insista siempre recibe un
+plazo válido. El harness no necesita interpretarlo para evitar la sobrecarga
+porque el gate local ya la evita.
 
 ### Watchdog y límites de contexto
 
 | Variable | Default | Descripción |
 |---|---|---|
 | `NIM_STREAM_IDLE_TIMEOUT_MS` | `600000` | Si un stream SSE no envía bytes en este tiempo, se aborta (`stream_idle_timeout`). 10 min por defecto porque NIM puede pensar minutos (observados 318s) antes de emitir tool_calls sin chunks; solo atrapa streams muertos de verdad. |
-| `NIM_SLOT_DELAY_MS` | `2500` | Espaciado entre slots de cuota. |
-| `NIM_MAX_QUEUE_DELAY_MS` | `600000` | Espera máxima (10 min) antes de devolver 429 local por falta de slots; bájalo solo si tus clientes tienen timeouts más cortos. |
+| `NIM_SLOT_DELAY_MS` | `2500` | Espaciado entre slots de cuota. La reserva admitida se espera realmente antes del envío (`[id] waiting ...ms for scheduled NIM slot`), con tope `NIM_MAX_QUEUE_DELAY_MS`. |
+| `NIM_MAX_QUEUE_DELAY_MS` | `600000` | Espera máxima (10 min) antes de devolver 429 local por falta de slots; limita también la espera del slot ya admitido; bájalo solo si tus clientes tienen timeouts más cortos. |
 
 ### Esperar antes que sobrepasar el límite
 
@@ -327,7 +370,14 @@ NVIDIA del permitido. **Excepción**: `circuit_open` (429 real de NVIDIA) no se
 espera — la penalización es de 40 min y la request se deniega de inmediato.
 Verificado en vivo con cupo 2: la tercera request tardó ~4 s en esperar (tope
 configurado) antes de recibir el 429 local, sin llegar a NVIDIA.
-| `NIM_MAX_CONCURRENT` | `6` | Leases simultáneos por proveedor (el log mostraba sondas paralelas del harness). |
+
+Además, la reserva admitida se **espera** antes del `httpClient.Do`: `TryDispatch`
+solo cuenta peticiones en una ventana de 60 s pero no las espacia, y el log mostró
+6 despachos en 172 ms (`sent=6/32`) seguidos de un 429 real de NIM. Con el espera
+activa, esos mismos 6 envíos quedan separados por `NIM_SLOT_DELAY_MS`, por lo que
+el burst que dispara la penalización no llega al gateway. Si el contexto se cancela
+durante esa espera se libera el lease.
+| `NIM_MAX_CONCURRENT` | `2` | Leases simultáneos por proveedor. Reducido de 6 a 2 porque el burst de streams largos con un presupuesto alto de `max_tokens` es lo que dispara el 429 de NIM, no el total de rpm. |
 | `NIM_MAX_CONTEXT_TOKENS` | `200000` | Rechaza (400) cuando el contexto estimado supera estos tokens. Estimación propia (~4 caracteres/token en latin, 1 por rún CJK) sobre todos los mensajes, tool calls y tool results. No hay límite en bytes: el contexto se mide en tokens. |
 
 El límite de contexto se mide en **tokens estimados**, no en número de mensajes:

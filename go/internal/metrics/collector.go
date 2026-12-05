@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"proxy-llms-go/internal/logger"
+	"proxy-llms-go/internal/tracing"
 	"proxy-llms-go/internal/types"
 )
 
@@ -31,6 +32,13 @@ type Collector struct {
 	startTime           time.Time
 	upstreamStatus      int
 	firstChunkTime      time.Time
+	firstContentTime    time.Time
+	lastContentTime     time.Time
+	maxGapMs            float64
+	upstreamStartTime   time.Time
+	retries             int
+	eofKind             string
+	upstreamRequestID   string
 	generationStartTime time.Time
 	generationEndTime   time.Time
 	chunkCount          int
@@ -40,10 +48,12 @@ type Collector struct {
 	pendingLine         string
 	streamDone          bool
 	streamError         *ErrorInfo
+	trace               *tracing.Request
 
 	// OnMetrics, when set, receives every recorded metric (for the TUI/debug
 	// endpoint "last request" panel).
 	OnMetrics func(types.RequestMetrics)
+	OnTrace   func(tracing.Record)
 }
 
 // NewCollector starts timing a request. maxTokens is the optional max_tokens
@@ -62,6 +72,17 @@ func NewCollector(s *Store, cfg types.Config, requestID, model, provider string,
 		isStream:           isStream,
 		maxTokensRequested: maxTokens,
 		startTime:          now,
+		trace:              tracing.New(requestID, model, provider, isStream),
+	}
+}
+
+// Trace returns the request-scoped trace shared with the upstream provider.
+func (c *Collector) Trace() *tracing.Request { return c.trace }
+
+// ObserveInput records only tool-result IDs and names, never result content.
+func (c *Collector) ObserveInput(payload map[string]any) {
+	if c != nil && c.trace != nil {
+		c.trace.ObserveInput(payload)
 	}
 }
 
@@ -86,11 +107,53 @@ func (c *Collector) MarkGenerationEnd() {
 // SetUpstreamStatus stores the HTTP status received from the upstream provider.
 func (c *Collector) SetUpstreamStatus(status int) { c.upstreamStatus = status }
 
-// AddChunk records one content delta and its character count.
+// AddChunk records one content delta and its character count. It also tracks
+// when real content first arrived and the longest pause between deltas, which
+// distinguishes a slow model from an upstream stream that produced nothing.
 func (c *Collector) AddChunk(chars int) {
+	now := time.Now()
+	if c.firstContentTime.IsZero() {
+		c.firstContentTime = now
+	}
+	if !c.lastContentTime.IsZero() {
+		if gap := float64(now.Sub(c.lastContentTime).Milliseconds()); gap > c.maxGapMs {
+			c.maxGapMs = gap
+		}
+	}
+	c.lastContentTime = now
 	c.chunkCount++
 	c.totalChars += chars
 }
+
+// ContentChunks reports how many content deltas the stream actually carried.
+func (c *Collector) ContentChunks() int { return c.chunkCount }
+
+// ResetPending drops a partial SSE line left by a failed upstream attempt so
+// the next attempt starts with a clean parser state.
+func (c *Collector) ResetPending() {
+	c.pendingLine = ""
+	c.streamDone = false
+}
+
+// StreamErrorType reports the current stream error, if any.
+func (c *Collector) StreamErrorType() string {
+	if c.streamError == nil {
+		return ""
+	}
+	return c.streamError.Type
+}
+
+// SetRetries records how many times an empty upstream stream was retried.
+func (c *Collector) SetRetries(n int) { c.retries = n }
+
+// SetEOFKind records how the upstream stream terminated.
+func (c *Collector) SetEOFKind(kind string) { c.eofKind = kind }
+
+// SetUpstreamRequestID records the upstream correlation header (never a secret).
+func (c *Collector) SetUpstreamRequestID(id string) { c.upstreamRequestID = id }
+
+// MarkUpstreamStart starts the upstream-stream clock; call it again after a retry.
+func (c *Collector) MarkUpstreamStart() { c.upstreamStartTime = time.Now() }
 
 // SetUsage stores real token usage extracted from the final SSE chunk.
 func (c *Collector) SetUsage(usage map[string]float64) {
@@ -128,11 +191,23 @@ func (c *Collector) calculateMetrics(status int, errInfo *ErrorInfo) types.Reque
 		UpstreamStatus:     status,
 		Timestamp:          now.UnixMilli(),
 		MaxTokensRequested: c.maxTokensRequested,
+		Chunks:             c.chunkCount,
+		Chars:              c.totalChars,
+		Retries:            c.retries,
+		EOFKind:            c.eofKind,
+		UpstreamRequestID:  c.upstreamRequestID,
 	}
 	if c.isStream {
 		if !c.firstChunkTime.IsZero() {
 			m.TTFTMs = elapsedMs(c.startTime, c.firstChunkTime)
 		}
+		if !c.firstContentTime.IsZero() {
+			m.FirstContentMs = elapsedMs(c.startTime, c.firstContentTime)
+		}
+		if !c.upstreamStartTime.IsZero() {
+			m.UpstreamMs = elapsedMs(c.upstreamStartTime, now)
+		}
+		m.MaxGapMs = c.maxGapMs
 		if !c.generationStartTime.IsZero() && !c.generationEndTime.IsZero() {
 			m.GenerationTimeMs = elapsedMs(c.generationStartTime, c.generationEndTime)
 		}
@@ -149,6 +224,7 @@ func (c *Collector) calculateMetrics(status int, errInfo *ErrorInfo) types.Reque
 func (c *Collector) RecordNonStreaming(status int, responseJSON any, errInfo *ErrorInfo) {
 	m := c.calculateMetrics(status, errInfo)
 	if root, ok := asMap(responseJSON); ok {
+		c.observeNonStreamingToolCalls(root)
 		if usage, ok := asMap(root["usage"]); ok {
 			m.PromptTokens = asFloat(usage["prompt_tokens"])
 			m.CompletionTokens = asFloat(usage["completion_tokens"])
@@ -171,7 +247,38 @@ func (c *Collector) RecordNonStreaming(status int, responseJSON any, errInfo *Er
 			}
 		}
 	}
+	if c.trace != nil {
+		c.trace.SetOutcome(status, m.FinishReason, m.ErrorType)
+	}
 	c.writeMetrics(m)
+}
+
+func (c *Collector) observeNonStreamingToolCalls(root map[string]any) {
+	choices, _ := root["choices"].([]any)
+	if len(choices) == 0 {
+		return
+	}
+	choice, _ := asMap(choices[0])
+	message, _ := asMap(choice["message"])
+	calls, _ := message["tool_calls"].([]any)
+	for i, raw := range calls {
+		call, _ := asMap(raw)
+		fn, _ := asMap(call["function"])
+		id, _ := call["id"].(string)
+		name, _ := fn["name"].(string)
+		c.trace.AddToolCall(i, id, name)
+	}
+	// Anthropic-compatible non-streaming response shape.
+	content, _ := message["content"].([]any)
+	for i, raw := range content {
+		block, _ := asMap(raw)
+		if block == nil || block["type"] != "tool_use" {
+			continue
+		}
+		id, _ := block["id"].(string)
+		name, _ := block["name"].(string)
+		c.trace.AddToolCall(i, id, name)
+	}
 }
 
 // RecordStreaming uses usage from the last SSE chunk when available, otherwise
@@ -180,6 +287,13 @@ func (c *Collector) RecordStreaming(status int, errInfo *ErrorInfo) {
 	c.MarkGenerationEnd()
 	m := c.calculateMetrics(status, errInfo)
 	m.FinishReason = c.finishReason
+	if c.trace != nil {
+		errType := ""
+		if errInfo != nil {
+			errType = errInfo.Type
+		}
+		c.trace.SetOutcome(status, m.FinishReason, errType)
+	}
 	if c.usage != nil {
 		m.PromptTokens = c.usage["prompt_tokens"]
 		m.CompletionTokens = c.usage["completion_tokens"]
@@ -266,6 +380,8 @@ func (c *Collector) processCompleteLine(line string) {
 				Content          any `json:"content"`
 				ReasoningContent any `json:"reasoning_content"`
 				ToolCalls        []struct {
+					Index    *int   `json:"index"`
+					ID       string `json:"id"`
 					Function struct {
 						Name      string `json:"name"`
 						Arguments any    `json:"arguments"`
@@ -301,6 +417,15 @@ func (c *Collector) processCompleteLine(line string) {
 		// Tool-call deltas are generated tokens too: count the name and the
 		// partial JSON arguments so a tool-only stream is not recorded as 0.
 		for _, call := range delta.ToolCalls {
+			index := 0
+			if call.Index != nil {
+				index = *call.Index
+			} else if call.ID != "" {
+				for _, r := range call.ID {
+					index = index*31 + int(r)
+				}
+			}
+			c.trace.AddToolCall(index, call.ID, call.Function.Name)
 			if call.Function.Name != "" {
 				c.AddChunk(len(call.Function.Name))
 			}
@@ -354,16 +479,25 @@ func (c *Collector) StreamFinished() bool { return c.streamDone }
 func (c *Collector) writeMetrics(m types.RequestMetrics) {
 	// One ordered line per request so the server log / TUI shows what happened,
 	// comparable to the TS [METRICS] block: timing, tokens, finish reason.
-	logger.Info("[metrics] id=%s model=%s provider=%s status=%d stream=%t max_tokens=%.0f ttft=%.0fms gen=%.0fms total=%.0fms prompt=%d completion=%d tok/s=%.2f finish=%s chunks=%d chars=%d%s",
+	logger.Info("[metrics] id=%s model=%s provider=%s status=%d stream=%t max_tokens=%.0f ttft=%.0fms gen=%.0fms total=%.0fms prompt=%d completion=%d tok/s=%.2f finish=%s chunks=%d chars=%d first_content=%.0fms gap=%.0fms upstream=%.0fms retries=%d eof=%s upstream_id=%s%s",
 		m.RequestID, m.Model, m.Provider, m.UpstreamStatus, m.IsStream, m.MaxTokensRequested,
 		m.TTFTMs, m.GenerationTimeMs, m.TotalProxyMs,
 		int(m.PromptTokens), int(m.CompletionTokens), m.TokensPerSecond,
-		orDash(m.FinishReason), c.chunkCount, c.totalChars, errSuffix(m))
-	if m.IsStream && m.FinishReason == "" && m.ErrorType == "" {
-		logger.Warn("[stream] id=%s ended without finish_reason (client will retry)", m.RequestID)
+		orDash(m.FinishReason), c.chunkCount, c.totalChars,
+		m.FirstContentMs, m.MaxGapMs, m.UpstreamMs, m.Retries,
+		orDash(m.EOFKind), orDash(m.UpstreamRequestID), errSuffix(m))
+	// A missing finish_reason is worth warning about even when the stream
+	// already carries an error (e.g. incomplete_stream): that is exactly the
+	// case where the client received an injected error event instead of a
+	// normal terminal chunk.
+	if m.IsStream && m.FinishReason == "" {
+		logger.Warn("[stream] id=%s ended without finish_reason (error=%s)", m.RequestID, orDash(m.ErrorType))
 	}
 	if c.OnMetrics != nil {
 		c.OnMetrics(m)
+	}
+	if c.OnTrace != nil && c.trace != nil {
+		c.OnTrace(c.trace.Snapshot())
 	}
 	// LOG_METRICS controls persistence only; the log line above is emitted
 	// whenever INFO is enabled (DEBUG=true or the TUI history), as in the TS

@@ -10,6 +10,7 @@ import (
 	"proxy-llms-go/internal/logger"
 	"proxy-llms-go/internal/metrics"
 	"proxy-llms-go/internal/providers"
+	"proxy-llms-go/internal/tracing"
 	"proxy-llms-go/internal/utils"
 )
 
@@ -44,20 +45,19 @@ func (a *App) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	providerConfig, ok := config.ProviderConfigs[*providerDC]
+	dynamicResolved := false
 	if !ok {
 		utils.WriteAPIResponse(w, http.StatusBadRequest, false, nil,
 			`Unknown provider: "`+*providerDC+`". Supported: `+config.SupportedProviders(), nil)
 		return
 	}
-	if *providerDC == "nvidia" {
-		_, resolveErr := config.ResolveModel(providerConfig, model)
-		if resolveErr != nil {
-			if nvidiaModel, ok := a.dynamicNvidiaModel(r, model); ok {
-				providerConfig = cloneProviderConfig(providerConfig)
-				alias := strings.TrimPrefix(model, "nvidia/")
-				providerConfig.Models[alias] = nvidiaModel
-				providerConfig.ModelOrder = append(providerConfig.ModelOrder, alias)
-			}
+	if _, resolveErr := config.ResolveModel(providerConfig, model); resolveErr != nil {
+		if dynModel, ok := a.dynamicProviderModel(*providerDC, model); ok {
+			providerConfig = cloneProviderConfig(providerConfig)
+			alias := strings.TrimPrefix(model, *providerDC+"/")
+			providerConfig.Models[alias] = dynModel
+			providerConfig.ModelOrder = append(providerConfig.ModelOrder, alias)
+			dynamicResolved = true
 		}
 	}
 	provider, err := providers.GetProviderByName(a.Cfg, *providerDC, a.Limiter)
@@ -75,6 +75,7 @@ func (a *App) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			writeChatError(w, apierror.New(err.Error(), http.StatusBadRequest, "invalid_reasoning_effort", err.Error(), nil), nil)
 			return
 		}
+		normalizeNvidiaReasoningEffort(transformed, model)
 	}
 	resolvedModel := "unknown"
 	if m, ok := transformed["model"].(string); ok && m != "" {
@@ -82,7 +83,7 @@ func (a *App) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	modelFormat := config.ResolveModelFormat(model)
 	defaults, hasDefaults := config.ResolveModelDefaults(model)
-	if !hasDefaults && !(strings.HasPrefix(model, "nvidia/") && resolvedModel != "unknown") {
+	if !hasDefaults && !dynamicResolved {
 		utils.WriteAPIResponse(w, http.StatusBadRequest, false, nil,
 			"Invalid model format. Expected \"provider/model\"", nil)
 		return
@@ -95,7 +96,7 @@ func (a *App) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			endpoint = "/chat/completions"
 		}
 	}
-	finalPayload := applyPayloadMiddlewares(transformed, a.Cfg, modelFormat)
+	finalPayload := applyPayloadMiddlewares(transformed, a.Cfg, modelFormat, a.compressStore)
 
 	gctx := a.applyGinapseContext(r, finalPayload)
 	isStream := finalPayload.Stream()
@@ -109,11 +110,14 @@ func (a *App) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	collector = metrics.NewCollector(a.Store, a.Cfg, id, resolvedModel, *providerDC, isStream, maxTokens)
 	collector.OnMetrics = a.trackMetrics
+	collector.OnTrace = a.recordTrace
+	collector.ObserveInput(finalPayload)
+	upstreamCtx := tracing.WithRequest(r.Context(), collector.Trace())
 
 	if isStream {
 		logger.Debug("[chat] entering streaming path (requestId=%s model=%s provider=%s endpoint=%s)",
 			id, resolvedModel, *providerDC, endpoint)
-		upstream, err := provider.MakeStreamRequest(r.Context(), endpoint, finalPayload)
+		upstream, err := provider.MakeStreamRequest(upstreamCtx, endpoint, finalPayload)
 		if err != nil {
 			if _, ok := err.(*apierror.Error); !ok {
 				err = apierror.New(err.Error(), http.StatusBadGateway, "upstream_network_error",
@@ -130,12 +134,15 @@ func (a *App) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer upstream.Body.Close()
+		retry := func() (*http.Response, error) {
+			return provider.MakeStreamRequest(upstreamCtx, endpoint, finalPayload)
+		}
 		proxySSE(w, upstream, collector,
-			time.Duration(a.Cfg.NIMStreamIdleTimeoutMs)*time.Millisecond, false)
+			time.Duration(a.Cfg.NIMStreamIdleTimeoutMs)*time.Millisecond, false, retry)
 		return
 	}
 
-	response, err := provider.MakeRequest(r.Context(), endpoint, finalPayload, modelFormat)
+	response, err := provider.MakeRequest(upstreamCtx, endpoint, finalPayload, modelFormat)
 	if err != nil {
 		writeChatError(w, err, collector)
 		return
