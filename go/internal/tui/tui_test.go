@@ -405,3 +405,49 @@ func TestRateLimitLineColors(t *testing.T) {
 		}
 	}
 }
+
+func TestPlainClickDoesNotSelectWholeLine(t *testing.T) {
+	logger.SetSink(io.Discard)
+	defer logger.SetSink(io.Discard)
+	logger.Configure(true, false, false)
+	for i := 0; i < 4; i++ {
+		logger.Info("linea-%d abcdefghij", i)
+	}
+
+	m := &model{
+		opts:   Options{Interval: time.Hour},
+		vp:     viewport.New(viewport.WithWidth(80), viewport.WithHeight(10)),
+		anchor: -1,
+		follow: true,
+	}
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	m.loadLogs()
+	target := len(m.logs) - 1
+	base := strings.Index(m.logs[target], "abcdefghij")
+	if base < 0 {
+		t.Fatalf("payload not found: %q", m.logs[target])
+	}
+	y := 2 + m.virtualLineAt(target) - m.vp.YOffset()
+
+	// Plain click on the 'c': cursor moves, but nothing is selected.
+	m.Update(tea.MouseClickMsg{X: 1 + base + 2, Y: y, Button: tea.MouseLeft})
+	m.Update(tea.MouseReleaseMsg{X: 1 + base + 2, Y: y, Button: tea.MouseLeft})
+	if !m.clicked {
+		t.Fatal("click should mark the cursor as mouse-placed")
+	}
+	if m.anchor != -1 {
+		t.Fatalf("plain click must not anchor a selection, anchor=%d", m.anchor)
+	}
+	if got := m.selectionText(); got != "" {
+		t.Fatalf("plain click must not select the whole line, got %q", got)
+	}
+
+	// Keyboard move restores the full-line cursor behaviour.
+	m.moveCursor(-1, false)
+	if m.clicked {
+		t.Fatal("keyboard move should clear the mouse-click flag")
+	}
+	if got := m.selectionText(); got != m.logs[m.cursor] {
+		t.Fatalf("keyboard cursor copies its line, got %q want %q", got, m.logs[m.cursor])
+	}
+}

@@ -126,6 +126,7 @@ type model struct {
 	logs       []string
 	cursor     int  // raw log line under the cursor (moves freely with keys/mouse)
 	cursorCol  int  // column (in cells) of the cursor within the line
+	clicked    bool // cursor placed by mouse: single-cell cursor, no whole-line selection
 	anchor     int  // selection anchor line; -1 = no selection
 	anchorCol  int  // selection anchor column
 	dragging   bool // left button held after a click in the log area
@@ -133,6 +134,22 @@ type model struct {
 	focus      int
 	showTraces bool
 	status     string
+	// render caches: re-rendering 1000 styled lines per mouse-motion event
+	// is what made selection laggy.
+	lineH         []int // wrapped height of each raw log line
+	virt          []int // prefix sums of lineH (len = len(logs)+1): virtual line of raw i = virt[i]
+	rendered      []string
+	renderedSrc   []string
+	renderedState []lineRenderState
+}
+
+// lineRenderState is the per-line input that produced rendered[i]; when both
+// the raw line and this state are unchanged, the rendered string is reused.
+type lineRenderState struct {
+	selected bool
+	c0, c1   int
+	cursor   bool
+	clicked  bool
 }
 
 func orDash(s string) string {
@@ -230,6 +247,8 @@ func (m *model) loadLogs() {
 	}
 	if len(m.logs) == 0 {
 		m.vp.SetContent("")
+		m.lineH, m.virt = nil, nil
+		m.rendered, m.renderedSrc, m.renderedState = nil, nil, nil
 		return
 	}
 	m.cursor = clamp(m.cursor, 0, len(m.logs)-1)
@@ -239,19 +258,48 @@ func (m *model) loadLogs() {
 	if m.follow {
 		m.cursor = len(m.logs) - 1
 	}
+	// Wrapped-height cache: virtualLineAt/rawLineAt become O(1)/O(log n)
+	// instead of O(n) lipgloss.Width scans per mouse event.
+	width := m.vp.Width()
+	m.lineH = make([]int, len(m.logs))
+	m.virt = make([]int, len(m.logs)+1)
+	for i, line := range m.logs {
+		h := 1
+		if width > 0 {
+			h = max(1, (lipgloss.Width(line)+width-1)/width)
+		}
+		m.lineH[i] = h
+		m.virt[i+1] = m.virt[i] + h
+	}
 	lo, hi, hasSel := m.selectionRange()
 	lines := make([]string, len(m.logs))
+	src := make([]string, len(m.logs))
+	states := make([]lineRenderState, len(m.logs))
 	for i, line := range m.logs {
 		base := levelStyle(line)
+		st := lineRenderState{cursor: i == m.cursor, clicked: m.clicked && i == m.cursor}
 		if hasSel && i >= lo && i <= hi {
 			c0, c1 := m.selectionCols(i, lo, hi)
-			lines[i] = renderSelected(line, c0, c1, base, i == m.cursor)
-		} else if i == m.cursor {
-			lines[i] = cursorStyle.Render(line)
-		} else {
-			lines[i] = base.Render(line)
+			st.selected, st.c0, st.c1 = true, c0, c1
 		}
+		if i < len(m.renderedSrc) && m.renderedSrc[i] == line && m.renderedState[i] == st {
+			lines[i] = m.rendered[i] // unchanged line: reuse the styled string
+		} else {
+			switch {
+			case st.selected:
+				lines[i] = renderSelected(line, st.c0, st.c1, base, st.cursor)
+			case st.cursor && st.clicked:
+				lines[i] = renderCellCursor(line, m.cursorCol, base)
+			case st.cursor:
+				lines[i] = cursorStyle.Render(line)
+			default:
+				lines[i] = base.Render(line)
+			}
+		}
+		src[i] = line
+		states[i] = st
 	}
+	m.rendered, m.renderedSrc, m.renderedState = lines, src, states
 	m.vp.SetContent(strings.Join(lines, "\n"))
 	if m.follow {
 		m.vp.GotoBottom()
@@ -384,6 +432,15 @@ func renderSelected(raw string, c0, c1 int, base lipgloss.Style, cursorLine bool
 	return edge.Render(string(runes[:c0])) + selStyle.Render(string(runes[c0:c1])) + edge.Render(string(runes[c1:]))
 }
 
+// renderCellCursor renders a mouse-placed cursor: a single inverted cell at
+// col instead of highlighting the whole line.
+func renderCellCursor(raw string, col int, base lipgloss.Style) string {
+	runes := []rune(raw)
+	col = clamp(col, 0, len(runes))
+	end := min(col+1, len(runes))
+	return base.Render(string(runes[:col])) + cursorStyle.Render(string(runes[col:end])) + base.Render(string(runes[end:]))
+}
+
 // selectionRange returns the selected raw-line range. Without an anchor the
 // selection is just the cursor line.
 func (m *model) selectionRange() (lo, hi int, ok bool) {
@@ -429,6 +486,7 @@ func (m *model) moveCursor(delta int, extend bool) {
 	if len(m.logs) == 0 {
 		return
 	}
+	m.clicked = false // keyboard cursor keeps the full-line highlight
 	if extend {
 		if m.anchor < 0 {
 			m.anchor = m.cursor
@@ -463,8 +521,11 @@ func (m *model) ensureVisible() {
 }
 
 // virtualLineAt converts a raw log-line index to the viewport YOffset
-// (virtual, wrapped lines).
+// (virtual, wrapped lines). O(1) via the prefix-sum cache built in loadLogs.
 func (m *model) virtualLineAt(raw int) int {
+	if len(m.virt) > 0 {
+		return m.virt[min(max(raw, 0), len(m.virt)-1)]
+	}
 	width := m.vp.Width()
 	if width <= 0 {
 		return raw
@@ -477,6 +538,10 @@ func (m *model) virtualLineAt(raw int) int {
 }
 
 func (m *model) rawLineAt(yoffset int) int {
+	if len(m.virt) > 1 {
+		// first raw line whose wrapped segment ends past yoffset
+		return min(sort.Search(len(m.logs), func(i int) bool { return m.virt[i+1] > yoffset }), len(m.logs)-1)
+	}
 	width := m.vp.Width()
 	if width <= 0 || len(m.logs) == 0 {
 		return max(0, len(m.logs)-1)
@@ -501,6 +566,9 @@ func (m *model) selectionText() string {
 	}
 	lo, hi, hasSel := m.selectionRange()
 	if !hasSel {
+		if m.clicked {
+			return "" // a plain click selects nothing
+		}
 		return m.logs[m.cursor]
 	}
 	parts := make([]string, 0, hi-lo+1)
@@ -521,6 +589,10 @@ func (m *model) runAction(action string) (tea.Model, tea.Cmd) {
 		return m, tea.SetClipboard(strings.Join(m.logs, "\n"))
 	case "copy_sel":
 		text := m.selectionText()
+		if text == "" {
+			m.status = "Sin selección: arrastra con el ratón o usa shift+↑/↓"
+			return m, nil
+		}
 		m.status = fmt.Sprintf("Copiada selección (%d caracteres) al portapapeles", len(text))
 		return m, tea.SetClipboard(text)
 	case "quit":
@@ -594,7 +666,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if line, col, ok := m.logCellAt(mouse.X, mouse.Y); ok {
 			m.cursor, m.cursorCol = line, col
-			m.anchor = -1 // a plain click clears the selection; the drag re-anchors at the click cell
+			m.clicked = true // plain click: cell cursor, no whole-line selection
+			m.anchor = -1    // the drag re-anchors at the click cell
 			m.dragging = mouse.Button == tea.MouseLeft
 			m.follow = line == len(m.logs)-1
 			m.ensureVisible()
@@ -614,6 +687,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if line, col, ok := m.logCellAt(mouse.X, mouse.Y); ok {
 				if m.anchor < 0 {
 					m.anchor, m.anchorCol = m.cursor, m.cursorCol
+				}
+				if line == m.cursor && col == m.cursorCol {
+					return m, nil // same cell: skip the re-render
 				}
 				m.cursor, m.cursorCol = line, col
 				m.follow = false

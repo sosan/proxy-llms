@@ -91,6 +91,7 @@ func (a *App) HandleClaudeMessages(w http.ResponseWriter, r *http.Request) {
 	collector.OnMetrics = a.trackMetrics
 	collector.OnTrace = a.recordTrace
 	collector.ObserveInput(transformed)
+	attachTraceContext(w, r, collector)
 	r = r.WithContext(tracing.WithRequest(r.Context(), collector.Trace()))
 
 	endpoint := ""

@@ -13,9 +13,24 @@ import (
 	"proxy-llms-go/internal/compress"
 	"proxy-llms-go/internal/logger"
 	"proxy-llms-go/internal/metrics"
+	"proxy-llms-go/internal/tracing"
 	"proxy-llms-go/internal/types"
 	"proxy-llms-go/internal/utils"
 )
+
+// attachTraceContext parses the caller's W3C trace headers, stores them on
+// the request trace (so upstream calls join the trace) and echoes the proxy
+// span back in the response traceparent header. Invalid traceparent values
+// are dropped, never refused; baggage is never read.
+func attachTraceContext(w http.ResponseWriter, r *http.Request, collector *metrics.Collector) {
+	tc := tracing.FromHeaders(r.Header)
+	if tc == nil {
+		return
+	}
+	collector.Trace().SetTraceContext(tc)
+	w.Header().Set("traceparent", tc.Traceparent())
+	logger.Debug("[trace] traceId=%s spanId=%s parent=%s", tc.TraceID, tc.SpanID, tc.ParentSpanID)
+}
 
 func jsonLine(v any) string {
 	b, err := json.Marshal(v)

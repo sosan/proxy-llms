@@ -28,6 +28,8 @@ type AttemptRecord struct {
 type Record struct {
 	RequestID       string          `json:"requestId"`
 	ParentRequestID string          `json:"parentRequestId,omitempty"`
+	TraceID         string          `json:"traceId,omitempty"`
+	SpanID          string          `json:"spanId,omitempty"`
 	Model           string          `json:"model"`
 	Provider        string          `json:"provider"`
 	TimestampMs     int64           `json:"timestampMs"`
@@ -53,6 +55,7 @@ type SlotCounts struct {
 type Request struct {
 	mu            sync.Mutex
 	requestID     string
+	trace         *TraceContext
 	model         string
 	provider      string
 	startedAt     time.Time
@@ -94,6 +97,35 @@ func RequestID(ctx context.Context, fallback string) string {
 		return request.requestID
 	}
 	return fallback
+}
+
+// SetTraceContext attaches the caller's W3C trace context to this request.
+func (r *Request) SetTraceContext(tc *TraceContext) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.trace = tc
+	r.mu.Unlock()
+}
+
+// TraceContext returns the attached W3C trace context, or nil.
+func (r *Request) TraceContext() *TraceContext {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.trace
+}
+
+// UpstreamHeaders returns the W3C headers to forward to the upstream
+// provider, or nil when the caller sent no valid traceparent.
+func (r *Request) UpstreamHeaders() map[string]string {
+	if tc := r.TraceContext(); tc != nil {
+		return tc.UpstreamHeaders()
+	}
+	return nil
 }
 
 func (r *Request) ObserveInput(payload map[string]any) {
@@ -260,11 +292,16 @@ func (r *Request) Snapshot() Record {
 		attempts = append(attempts, item)
 	}
 	sort.Slice(attempts, func(i, j int) bool { return attempts[i].Number < attempts[j].Number })
-	return Record{
+	rec := Record{
 		RequestID: r.requestID, Model: r.model, Provider: r.provider,
 		TimestampMs: r.startedAt.UnixMilli(), DurationMs: float64(now.Sub(r.startedAt).Microseconds()) / 1000,
 		Status: r.status, Streaming: r.streaming, FinishReason: r.finishReason, Error: r.error,
 		InputToolResult: results, OutputToolCall: calls, Attempts: attempts,
 		Slots: SlotCounts{Request: 1, ToolResult: len(results), ToolCall: len(calls)},
 	}
+	if r.trace != nil {
+		rec.TraceID = r.trace.TraceID
+		rec.SpanID = r.trace.SpanID
+	}
+	return rec
 }

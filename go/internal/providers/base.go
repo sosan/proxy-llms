@@ -407,6 +407,13 @@ func (p *BaseProvider) newRequest(ctx context.Context, uri string, payload types
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	// Join the caller's W3C trace: forward traceparent (proxy span as
+	// parent) and tracestate upstream. Absent when the caller sent none.
+	if tr := tracing.FromContext(ctx); tr != nil {
+		for k, v := range tr.UpstreamHeaders() {
+			req.Header.Set(k, v)
+		}
+	}
 	return req, nil
 }
 

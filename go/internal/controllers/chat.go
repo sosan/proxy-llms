@@ -112,6 +112,7 @@ func (a *App) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	collector.OnMetrics = a.trackMetrics
 	collector.OnTrace = a.recordTrace
 	collector.ObserveInput(finalPayload)
+	attachTraceContext(w, r, collector)
 	upstreamCtx := tracing.WithRequest(r.Context(), collector.Trace())
 
 	if isStream {
