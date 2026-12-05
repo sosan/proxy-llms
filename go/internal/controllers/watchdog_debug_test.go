@@ -75,7 +75,7 @@ func TestContextLimits(t *testing.T) {
 	}
 	// The estimate must be exposed for the TUI/debug endpoint.
 	app := New(cfg)
-	app.checkContextLimits(types.Payload{"messages": []any{
+	_ = app.checkContextLimits(types.Payload{"messages": []any{
 		map[string]any{"role": "user", "content": "hola mundo"},
 	}})
 	if est := app.LastContext(); est == nil || est.Tokens <= 0 || est.LastMessageTokens <= 0 || est.Messages != 1 {
@@ -85,7 +85,7 @@ func TestContextLimits(t *testing.T) {
 
 func TestSlotDebugEndpoint(t *testing.T) {
 	app := New(types.Config{})
-	app.Limiter.ReserveWithCost(context.Background(), "nvidia", 2)
+	_, _ = app.Limiter.ReserveWithCost(context.Background(), "nvidia", 2)
 	app.Limiter.ChargeExtra("nvidia", 1)
 	h := app.Handler()
 	rec := doJSON(t, h, http.MethodGet, "/debug/slots?provider=nvidia", "")

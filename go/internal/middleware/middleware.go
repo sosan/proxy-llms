@@ -117,7 +117,7 @@ func RedactToken(path string) string {
 func splitPath(path string) []string {
 	out := []string{}
 	cur := ""
-	for i := 0; i < len(path); i++ {
+	for i := range len(path) {
 		if path[i] == '/' {
 			if cur != "" {
 				out = append(out, cur)

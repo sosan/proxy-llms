@@ -268,7 +268,7 @@ func (db *DB) InsertRateEvents(events []RateEvent) error {
 	}
 	statement, err := tx.Prepare(`INSERT INTO rate_events VALUES (?, ?, ?, ?, ?, ?)`)
 	if err != nil {
-		tx.Rollback()
+		_ = tx.Rollback()
 		return err
 	}
 	defer statement.Close()
@@ -278,7 +278,7 @@ func (db *DB) InsertRateEvents(events []RateEvent) error {
 		}
 		if _, err := statement.Exec(event.Sequence, event.TimestampMs, event.Provider,
 			event.Event, event.SlotKind, event.CircuitTill); err != nil {
-			tx.Rollback()
+			_ = tx.Rollback()
 			return err
 		}
 	}

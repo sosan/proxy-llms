@@ -536,7 +536,7 @@ func WithRateLimitHeaders(e *apierror.Error, provider string) *apierror.Error {
 		return e
 	}
 	seconds, _ := strconv.ParseFloat(retryAfter, 64)
-	resetAt := int64(math.Ceil(float64(time.Now().Unix()))) + int64(seconds)
+	resetAt := time.Now().Unix() + int64(seconds)
 
 	headers := make(map[string]string, len(e.ResponseHeaders)+6)
 	for k, v := range e.ResponseHeaders {

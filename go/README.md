@@ -149,8 +149,8 @@ SLOTS y el árbol TRAZAS; los IDs de prompt coinciden con las líneas `[trace]`,
 
 El backend anterior usaba chDB y guardaba sus datos bajo `data/chdb`. Esos
 archivos se conservan al migrar, pero no se pueden abrir directamente con
-DuckDB; `CHDB_PATH` solo genera un aviso y no se usa. Para compilar el binario
-con DuckDB se necesita CGO y un compilador C (`gcc` en Linux).
+DuckDB; `CHDB_PATH` está obsoleto: si está definida solo genera un aviso.
+Para compilar el binario con DuckDB se necesita CGO y un compilador C (`gcc` en Linux).
 
 Con esto, el binario puede distribuirse **sin secretos**: el archivo solo
 contiene ajustes y referencias, y los valores sensibles los inyecta el gestor

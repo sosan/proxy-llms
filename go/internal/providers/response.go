@@ -145,8 +145,12 @@ func NormalizeOpenAIResponse(value any) any {
 			if strings.TrimSpace(v) == "" {
 				fn["arguments"] = "{}"
 			} else if !json.Valid([]byte(v)) {
-				b, _ := json.Marshal(map[string]any{"raw": v})
-				fn["arguments"] = string(b)
+				b, err := json.Marshal(map[string]any{"raw": v})
+				if err != nil {
+					fn["arguments"] = "{}"
+				} else {
+					fn["arguments"] = string(b)
+				}
 			}
 		case nil:
 			if !exists {

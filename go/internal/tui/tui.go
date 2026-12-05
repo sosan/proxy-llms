@@ -470,7 +470,7 @@ func (m *model) virtualLineAt(raw int) int {
 		return raw
 	}
 	total := 0
-	for i := 0; i < raw && i < len(m.logs); i++ {
+	for i := range min(raw, len(m.logs)) {
 		total += max(1, (lipgloss.Width(m.logs[i])+width-1)/width)
 	}
 	return total
@@ -490,115 +490,6 @@ func (m *model) rawLineAt(yoffset int) int {
 		total += h
 	}
 	return max(0, len(m.logs)-1)
-}
-
-func renderTraces(traces []tracing.Record, fetchErr error, width, maxRows int) string {
-	var b strings.Builder
-	if fetchErr != nil {
-		b.WriteString(badStyle.Render("Error: " + fetchErr.Error()))
-		b.WriteString("\n")
-	}
-	if len(traces) == 0 {
-		b.WriteString(dimStyle.Render("Todavía no hay trazas de requests."))
-		return b.String()
-	}
-	rows := 0
-	write := func(line string) bool {
-		if rows >= maxRows-1 {
-			return false
-		}
-		if width > 1 && lipgloss.Width(line) > width {
-			line = truncateCells(line, width)
-		}
-		b.WriteString(line + "\n")
-		rows++
-		return true
-	}
-	shown := 0
-	for i := 0; i < len(traces) && shown < 5; i++ {
-		t := traces[i]
-		stamp := time.UnixMilli(t.TimestampMs).Local().Format("15:04:05")
-		statusStyle := okStyle
-		if t.Status >= 400 || t.Error != "" {
-			statusStyle = badStyle
-		}
-		root := fmt.Sprintf("● %s %s %s %s", stamp, t.RequestID, t.Model, statusStyle.Render(fmt.Sprintf("%d", t.Status)))
-		if !write(root) {
-			break
-		}
-		children := 0
-		if t.ParentRequestID != "" {
-			if !write("├─ follow-up de prompt " + t.ParentRequestID) {
-				break
-			}
-			children++
-		}
-		for _, attempt := range t.Attempts {
-			label := fmt.Sprintf("├─ upstream #%d · %d · %.0fms", attempt.Number, attempt.Status, attempt.DurationMs)
-			if attempt.Error != "" {
-				label += " · " + attempt.Error
-			}
-			if attempt.RetryDelayMs > 0 {
-				label += fmt.Sprintf(" · retry %.0fms", attempt.RetryDelayMs)
-			}
-			if !write(label) {
-				break
-			}
-			children++
-		}
-		for _, result := range t.InputToolResult {
-			label := "├─ tool_result"
-			if result.Name != "" {
-				label += " " + result.Name
-			}
-			if result.ID != "" {
-				label += " · " + result.ID
-			}
-			if !write(label) {
-				break
-			}
-			children++
-		}
-		for _, call := range t.OutputToolCall {
-			label := "└─ tool_call"
-			if call.Name != "" {
-				label += " " + call.Name
-			}
-			if call.ID != "" {
-				label += " · " + call.ID
-			}
-			if !write(label) {
-				break
-			}
-			children++
-		}
-		if children == 0 {
-			if !write(dimStyle.Render("└─ sin reintentos ni herramientas")) {
-				break
-			}
-		}
-		write(dimStyle.Render(fmt.Sprintf("   slots req=%d result=%d call=%d · finish=%s · %s",
-			t.Slots.Request, t.Slots.ToolResult, t.Slots.ToolCall, orDash(t.FinishReason), t.Provider)))
-		shown++
-		if rows >= maxRows-2 {
-			break
-		}
-	}
-	if shown == 0 {
-		b.WriteString(dimStyle.Render("Aumenta la altura del terminal para ver el árbol."))
-	}
-	return strings.TrimRight(b.String(), "\n")
-}
-
-func truncateCells(s string, width int) string {
-	if width < 2 {
-		return "…"
-	}
-	runes := []rune(s)
-	for len(runes) > 0 && lipgloss.Width(string(runes))+1 > width {
-		runes = runes[:len(runes)-1]
-	}
-	return string(runes) + "…"
 }
 
 // selectionText returns the exact selected substring: full lines between the
@@ -1031,9 +922,11 @@ func renderSlots(s Snapshot, fetchErr error, width, maxRows int) string {
 		dispatchLine += fmt.Sprintf(" | -1 en %ds", remaining)
 	}
 	if s.Limit > 0 && s.DispatchesInWindow >= s.Limit-2 {
-		b.WriteString(warnStyle.Render(dispatchLine) + "\n\n")
+		b.WriteString(warnStyle.Render(dispatchLine))
+		b.WriteString("\n\n")
 	} else {
-		b.WriteString(dispatchLine + "\n\n")
+		b.WriteString(dispatchLine)
+		b.WriteString("\n\n")
 	}
 
 	// Leyenda en vertical.
@@ -1083,7 +976,8 @@ func renderSlots(s Snapshot, fetchErr error, width, maxRows int) string {
 				row.WriteString(" ")
 			}
 		}
-		b.WriteString(row.String() + "\n")
+		b.WriteString(row.String())
+		b.WriteString("\n")
 	}
 	if rows > shown {
 		b.WriteString(dimStyle.Render(fmt.Sprintf("… %d filas más\n", rows-shown)))

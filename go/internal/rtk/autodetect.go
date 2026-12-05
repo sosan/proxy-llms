@@ -9,7 +9,6 @@ var (
 	reGitDiff       = regexp.MustCompile(`(?m)^diff --git `)
 	reGitDiffHunk   = regexp.MustCompile(`(?m)^@@ `)
 	reGitStatus     = regexp.MustCompile(`(?m)^On branch |^nothing to commit|^Changes (not |to be )|^Untracked files:`)
-	rePorcelain     = regexp.MustCompile(`(?m)^[ MADRCU?!][ MADRCU?!] \S`)
 	reBuildOutput   = regexp.MustCompile(`(?im)^(npm (warn|error|ERR!)|yarn (warn|error)|\s*Compiling\s+\S+|\s*Downloading\s+\S+|added \d+ package|\[ERROR\]|BUILD (SUCCESS|FAILED)|\s*Finished\s+|Successfully (installed|built)|ERROR:)`)
 	reTreeGlyph     = regexp.MustCompile(`[├└]──|│  `)
 	reLSRow         = regexp.MustCompile(`(?m)^[-dlbcps][rwx-]{9}`)

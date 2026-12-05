@@ -72,7 +72,6 @@ func (c *wsConn) ReadLoop() {
 		if _, err := io.ReadFull(c.bufr, header); err != nil {
 			return
 		}
-		fin := header[0]&0x80 != 0
 		opcode := header[0] & 0x0f
 		masked := header[1]&0x80 != 0
 		length := int64(header[1] & 0x7f)
@@ -117,7 +116,7 @@ func (c *wsConn) ReadLoop() {
 		case 0x9: // ping -> pong
 			_ = c.WriteFrame(0xA, payload)
 		}
-		if !fin {
+		if header[0]&0x80 == 0 { // drop fragmented frames (no continuation support)
 			continue
 		}
 	}

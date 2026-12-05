@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -111,12 +112,12 @@ func main() {
 	if opts.command == "embedded" {
 		keys := config.EmbeddedKeys()
 		if len(keys) == 0 {
-			fmt.Println("sin variables embebidas (usa scripts/build.sh con ENV_FILE)")
+			logger.Notice("sin variables embebidas (usa scripts/build.sh con ENV_FILE)")
 			return
 		}
-		fmt.Println("variables embebidas:")
+		logger.Notice("variables embebidas:")
 		for _, key := range keys {
-			fmt.Println("  " + key)
+			logger.Notice("  %s", key)
 		}
 		return
 	}
@@ -129,6 +130,14 @@ func main() {
 	port := cfg.Port
 	if port == "" {
 		port = "8787"
+	}
+	// Bind loopback by default: /stop, /api/*, /debug/slots and /metrics* are
+	// unauthenticated, so exposing them on a non-loopback interface would let
+	// anyone on the network stop the proxy or read its state. Set HOST to
+	// override (e.g. HOST=0.0.0.0 behind an authenticating reverse proxy).
+	host := cfg.Host
+	if host == "" {
+		host = "127.0.0.1"
 	}
 
 	// "tui" monitors an already-running proxy without starting a new server.
@@ -158,7 +167,7 @@ func main() {
 	}
 	defer app.Close()
 	server := &http.Server{
-		Addr:              ":" + port,
+		Addr:              net.JoinHostPort(host, port),
 		Handler:           app.Handler(),
 		ReadHeaderTimeout: 30 * time.Second,
 	}

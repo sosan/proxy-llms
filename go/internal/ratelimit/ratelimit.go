@@ -253,7 +253,7 @@ func (l *Limiter) RefundReservation(provider, token string, scheduledAt int64, c
 	}
 	slotDelay := float64(l.effectiveRateLimit(provider).MinRetryDelayMs)
 	events := make([]storage.RateEvent, 0, cost)
-	for i := 0; i < cost; i++ {
+	for i := range cost {
 		at := float64(scheduledAt) + float64(i)*slotDelay
 		kind, ok := l.removeSlot(at, "", false)
 		if !ok {
@@ -348,14 +348,6 @@ func (l *Limiter) requestsPerMinute(provider string) int {
 			return int(math.Floor(parsed))
 		}
 	}
-	rl := rateLimitFor(provider)
-	if rl.RequestsPerMinute < minRPM {
-		return defaultRPM
-	}
-	return rl.RequestsPerMinute
-}
-
-func configuredRPM(provider string) int {
 	rl := rateLimitFor(provider)
 	if rl.RequestsPerMinute < minRPM {
 		return defaultRPM
@@ -507,7 +499,7 @@ func (l *Limiter) ReserveWithCost(ctx context.Context, provider string, cost int
 
 	// 5. Reserve all slots and create one in-flight lease for the HTTP call.
 	rateEvents := make([]storage.RateEvent, 0, cost)
-	for i := 0; i < cost; i++ {
+	for i := range cost {
 		slotAt := earliestSlot + float64(i)*slotDelay
 		kind := "request"
 		if i > 0 {
@@ -551,14 +543,14 @@ func (l *Limiter) ChargeExtra(provider string, count int) {
 	defer l.mu.Unlock()
 	now := float64(l.now())
 	rateEvents := make([]storage.RateEvent, 0, count)
-	for i := 0; i < count; i++ {
+	for i := range count {
 		ts := now + float64(i)
 		rateEvents = append(rateEvents, storage.RateEvent{TimestampMs: int64(ts), Provider: provider, Event: "slot", SlotKind: "tool_call"})
 	}
 	if err := l.persistRateEvents(rateEvents); err != nil {
 		return
 	}
-	for i := 0; i < count; i++ {
+	for i := range count {
 		l.slots = append(l.slots, now+float64(i))
 		l.slotKinds = append(l.slotKinds, "tool_call")
 	}

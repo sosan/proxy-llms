@@ -278,8 +278,3 @@ func asSliceAny(v any) []any {
 	a, _ := v.([]any)
 	return a
 }
-
-func asString(v any) string {
-	s, _ := v.(string)
-	return s
-}

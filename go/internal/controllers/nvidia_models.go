@@ -17,12 +17,6 @@ func cloneProviderConfig(src types.ProviderConfig) types.ProviderConfig {
 	return dst
 }
 
-// nvidiaReasoningEfforts are the only reasoning_effort values NVIDIA NIM
-// accepts on non-DeepSeek models. Harnesses like oh-my-pi send harness-level
-// levels (xhigh, minimal, max, none) that NIM rejects with a bare 400
-// "Invalid request", so they are normalized here instead of passed through.
-var nvidiaReasoningEfforts = map[string]bool{"low": true, "medium": true, "high": true}
-
 // normalizeNvidiaReasoningEffort maps or drops a client-sent reasoning_effort
 // for non-DeepSeek NVIDIA models so NIM never sees an unsupported value.
 func normalizeNvidiaReasoningEffort(out types.Payload, model string) {

@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"strings"
 	"time"
 
@@ -139,9 +138,6 @@ func toolID() string { return "tool_" + randomID(4) }
 // callID returns a fresh "call_" prefixed identifier (used by SSE tool calls).
 func callID() string { return "call_" + randomID(4) }
 
-// heuristicToolID returns the id shape used by the TypeScript heuristic parser.
-func heuristicToolID() string { return "toolu_heuristic_" + randomID(4) }
-
 // stopSequences normalizes OpenAI's `stop` (string or string array) into the
 // Anthropic `stop_sequences` shape. The original `stop` key is left intact on
 // the payload so that passthrough consumers still see it.
@@ -179,7 +175,3 @@ func openAIArguments(v any) map[string]any {
 	}
 	return map[string]any{}
 }
-
-// asFloatString formats a numeric argument as JavaScript would (no exponent
-// for the small numbers typical of requests).
-func asFloatString(f float64) string { return fmt.Sprintf("%v", f) }

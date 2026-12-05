@@ -23,7 +23,7 @@ func ResolveGatewayModel(cfg types.Config, payload types.Payload) (types.Payload
 	}
 	updated := payload.Clone()
 	idx := -1
-	for i := 0; i < len(mapped); i++ {
+	for i := range len(mapped) {
 		if mapped[i] == '/' {
 			idx = i
 			break
@@ -55,7 +55,7 @@ func ParseClaudeRequest(payload types.Payload) (string, error) {
 }
 
 func splitFirst(s string, sep byte) []string {
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		if s[i] == sep {
 			return []string{s[:i], s[i+1:]}
 		}

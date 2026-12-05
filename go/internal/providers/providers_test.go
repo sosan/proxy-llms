@@ -332,7 +332,7 @@ func TestCreateUpstreamError(t *testing.T) {
 
 	locked := p.CreateUpstreamError(errorResponse(429, map[string]string{"Retry-After": "120"}, `{"error":{"message":"slow down"}}`),
 		map[string]any{"error": map[string]any{"message": "slow down"}}, "nvidia")
-	WithRateLimitHeaders(locked, "nvidia")
+	_ = WithRateLimitHeaders(locked, "nvidia")
 	if locked.Status != 429 || locked.Code != "upstream_rate_limited" {
 		t.Fatalf("429 error = %+v", locked)
 	}

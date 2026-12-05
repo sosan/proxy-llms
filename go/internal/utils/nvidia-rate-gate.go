@@ -3,7 +3,6 @@ package utils
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -74,7 +73,7 @@ func ParseRetryAfterMs(retryAfter string) (int64, bool) {
 	}
 	if t, err := http.ParseTime(retryAfter); err == nil {
 		d := t.UnixMilli() - time.Now().UnixMilli()
-		if d < 0 || math.IsNaN(float64(d)) {
+		if d < 0 {
 			d = 0
 		}
 		return d, true

@@ -227,7 +227,7 @@ func crushObjectArray(items []any, query string, store *CcrStore, cfg CrusherCon
 		}
 	}
 	// Boundary keep.
-	for i := 0; i < kFirst && i < n; i++ {
+	for i := range min(kFirst, n) {
 		keep[i] = true
 	}
 	for i := n - kLast; i < n; i++ {
@@ -319,7 +319,7 @@ func crushStringArray(items []any, query string, store *CcrStore, cfg CrusherCon
 			keep[i] = true
 		}
 	}
-	for i := 0; i < kFirst && i < n; i++ {
+	for i := range min(kFirst, n) {
 		keep[i] = true
 	}
 	for i := n - kLast; i < n; i++ {
@@ -356,7 +356,7 @@ func crushNumberArray(items []any, query string, store *CcrStore, cfg CrusherCon
 	kTotal := adaptiveK(n, cfg)
 	kFirst, kLast, _ := computeKSplit(kTotal, cfg)
 	keep := map[int]bool{}
-	for i := 0; i < kFirst && i < n; i++ {
+	for i := range min(kFirst, n) {
 		keep[i] = true
 	}
 	for i := n - kLast; i < n; i++ {

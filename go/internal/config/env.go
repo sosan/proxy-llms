@@ -71,8 +71,8 @@ var knownKeys = []string{
 	"GINAPSE_INTERNAL_HMAC", "GINAPSE_INTERNAL_HMAC_PREVIOUS", "WRANGLER_PUBLIC_HOST",
 	"GINAPSE_TOKEN", "NIM_CIRCUIT_TTL_MS", "NIM_STREAM_IDLE_TIMEOUT_MS",
 	"NIM_SLOT_DELAY_MS", "NIM_MAX_QUEUE_DELAY_MS", "NIM_MAX_CONCURRENT",
-	"NIM_MAX_CONTEXT_TOKENS", "PORT",
-	"LOG_DIR", "LOG_MAX_BYTES", "LOG_MAX_BACKUPS", "DUCKDB_PATH", "CHDB_PATH",
+	"NIM_MAX_CONTEXT_TOKENS", "PORT", "HOST",
+	"LOG_DIR", "LOG_MAX_BYTES", "LOG_MAX_BACKUPS", "DUCKDB_PATH",
 }
 
 // readConfigFile parses KEY=VALUE lines. Values may reference other variables
@@ -350,6 +350,7 @@ func LoadConfig(options ...Options) types.Config {
 		GinapsePublicHost:           get("WRANGLER_PUBLIC_HOST"),
 		GinapseToken:                get("GINAPSE_TOKEN"),
 		Port:                        get("PORT"),
+		Host:                        get("HOST"),
 		LogDir:                      logDir,
 		LogMaxBytes:                 int64Env("LOG_MAX_BYTES", 10<<20),
 		LogMaxBackups:               intEnv("LOG_MAX_BACKUPS", 5),

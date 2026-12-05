@@ -56,7 +56,10 @@ func (a *App) HandleEmbeddings(w http.ResponseWriter, r *http.Request) {
 	upstreamPayload["model"] = upstreamModel
 	keyPayload := upstreamPayload.Clone()
 	delete(keyPayload, "input")
-	encoded, _ := json.Marshal(keyPayload)
+	encoded, err := json.Marshal(keyPayload)
+	if err != nil {
+		encoded = []byte("{}")
+	}
 	key := providerName + ":" + string(encoded)
 	result, err := a.embedBatch.Submit(r.Context(), key, inputs, func(ctx context.Context, grouped []any) (any, error) {
 		batchPayload := upstreamPayload.Clone()
@@ -84,7 +87,7 @@ func (a *App) HandleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	rows := make([]any, result.Count)
-	for i := 0; i < result.Count; i++ {
+	for i := range result.Count {
 		row, _ := data[result.Offset+i].(map[string]any)
 		if row == nil {
 			rows[i] = data[result.Offset+i]

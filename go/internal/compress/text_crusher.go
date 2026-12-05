@@ -59,7 +59,7 @@ func CrushText(content, query string, store *CcrStore) (string, bool) {
 		}
 	}
 	keep := map[int]bool{}
-	for i := 0; i < firstKeep && i < n; i++ {
+	for i := range min(firstKeep, n) {
 		keep[i] = true
 	}
 	for i := n - lastKeep; i < n; i++ {

@@ -42,8 +42,7 @@ func DetectContentType(content string) ContentType {
 	if s == "" {
 		return TypeProse
 	}
-	if t, ok := tryDetectJSON(s); ok {
-		_ = t
+	if _, ok := tryDetectJSON(s); ok {
 		return TypeJSON
 	}
 	if isDiff(s) {

@@ -37,5 +37,5 @@ if [[ -n "${CONFIG_FILE:-}" ]] && [[ "$*" != *"--config"* ]]; then
   set -- --config "$CONFIG_FILE" "$@"
 fi
 
-echo "Lanzando $BIN (PORT=${PORT:-${PROXY_PORT:-8787}})" >&2
+echo "Lanzando $BIN (HOST=${HOST:-127.0.0.1} PORT=${PORT:-${PROXY_PORT:-8787}})" >&2
 exec "$BIN" "$@"

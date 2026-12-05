@@ -200,8 +200,3 @@ func (a *App) streamClaudeResponse(
 		flusher.Flush()
 	}
 }
-
-func isEmptyArray(v any) bool {
-	arr, ok := v.([]any)
-	return !ok || len(arr) == 0
-}

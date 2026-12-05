@@ -50,6 +50,8 @@ type Config struct {
 	GinapsePublicHost           string
 	GinapseToken                string
 	Port                        string
+	// Host is the bind address; empty means 127.0.0.1 (loopback only).
+	Host string
 
 	// On-disk rotating logs: LogDir is the directory ("logs" by default;
 	// "off"/"none"/"false" disables), rotated at LogMaxBytes keeping

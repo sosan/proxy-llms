@@ -134,7 +134,8 @@ func Ls(input string) string {
 
 	var out strings.Builder
 	for _, dir := range dirs {
-		out.WriteString(dir + "/\n")
+		out.WriteString(dir)
+		out.WriteString("/\n")
 	}
 	for _, file := range files {
 		fmt.Fprintf(&out, "%s  %s\n", file[0], file[1])
@@ -649,7 +650,8 @@ func BuildOutput(input string) string {
 
 	var out strings.Builder
 	for _, d := range deprecations[:min(len(deprecations), 3)] {
-		out.WriteString(d + "\n")
+		out.WriteString(d)
+		out.WriteString("\n")
 	}
 	if len(deprecations) > 3 {
 		fmt.Fprintf(&out, "... +%d more deprecated packages\n", len(deprecations)-3)
@@ -661,16 +663,19 @@ func BuildOutput(input string) string {
 		fmt.Fprintf(&out, "Downloaded %d packages\n", downloadingCount)
 	}
 	for _, e := range errors {
-		out.WriteString(e + "\n")
+		out.WriteString(e)
+		out.WriteString("\n")
 	}
 	for _, w := range warnings[:min(len(warnings), 5)] {
-		out.WriteString(w + "\n")
+		out.WriteString(w)
+		out.WriteString("\n")
 	}
 	if len(warnings) > 5 {
 		fmt.Fprintf(&out, "... +%d more warnings\n", len(warnings)-5)
 	}
 	if summary != "" {
-		out.WriteString(summary + "\n")
+		out.WriteString(summary)
+		out.WriteString("\n")
 	}
 	result := strings.TrimRight(out.String(), "\n")
 	if result == "" {
