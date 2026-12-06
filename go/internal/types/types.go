@@ -32,6 +32,13 @@ type Config struct {
 	CavemanEnabled     bool
 	CavemanLevel       string
 	CompressionEnabled bool
+	// IdempotencyEnabled (default true) activates Idempotency-Key handling on
+	// the chat endpoints. ResponseCacheEnabled (default false) caches
+	// non-streaming responses by exact body hash. PromptCachingEnabled
+	// (default true) injects Anthropic cache_control breakpoints.
+	IdempotencyEnabled   bool
+	ResponseCacheEnabled bool
+	PromptCachingEnabled bool
 
 	AnalyticsAccountID string
 	AnalyticsAPIToken  string

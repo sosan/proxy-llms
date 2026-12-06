@@ -40,6 +40,7 @@ type App struct {
 	catalogMu     sync.Mutex
 	catalogs      map[string]catalogEntry
 	compressStore *compress.CcrStore
+	replay        *ReplayStore
 
 	// lastContext is the token estimate of the most recent request, shown by
 	// /debug/slots and the TUI.
@@ -167,7 +168,7 @@ func newApp(cfg types.Config, db *storage.DB) (*App, error) {
 		return nil, err
 	}
 	app := &App{Cfg: cfg, Store: store, Limiter: limiter, Proc: processor.New(cfg, limiter), DB: db,
-		embedBatch: embeddings.NewBatcher(8*time.Millisecond, 64), catalogs: make(map[string]catalogEntry), compressStore: compress.NewCcrStore()}
+		embedBatch: embeddings.NewBatcher(8*time.Millisecond, 64), catalogs: make(map[string]catalogEntry), compressStore: compress.NewCcrStore(), replay: NewReplayStore()}
 	if db != nil {
 		traces, err := db.LoadTraces(1000)
 		if err != nil {
@@ -358,11 +359,11 @@ func (a *App) dispatchProtected(w http.ResponseWriter, r *http.Request) {
 	method := r.Method
 	switch {
 	case rest == "/v1/chat/completions" && method == http.MethodPost:
-		a.HandleChatCompletions(w, r)
+		a.withReplay(a.HandleChatCompletions)(w, r)
 	case rest == "/v1/embeddings" && method == http.MethodPost:
 		a.HandleEmbeddings(w, r)
 	case rest == "/v1/messages" && method == http.MethodPost:
-		a.HandleClaudeMessages(w, r)
+		a.withReplay(a.HandleClaudeMessages)(w, r)
 	case rest == "/v1/messages" && (method == http.MethodHead || method == http.MethodOptions):
 		HandleProbe("POST, HEAD, OPTIONS")(w, r)
 	case rest == "/v1/messages/count_tokens" && method == http.MethodPost:

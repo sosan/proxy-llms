@@ -81,6 +81,11 @@ func applyPayloadMiddlewares(payload types.Payload, cfg types.Config, format str
 		}
 		rtkInjectCaveman(result, format, level)
 	}
+	// Prompt caching runs last so the breakpoint lands on the final system /
+	// tools content after every other middleware has rewritten it.
+	if cfg.PromptCachingEnabled {
+		applyPromptCaching(result, format)
+	}
 	return result
 }
 
