@@ -212,7 +212,7 @@ func TestParseWindowBucket(t *testing.T) {
 }
 
 func TestAuthMiddlewareDisabledWithoutKey(t *testing.T) {
-	handler := middleware.Auth("", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	handler := middleware.Auth("", nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(202)
 	}))
 	rec := httptest.NewRecorder()

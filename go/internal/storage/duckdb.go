@@ -77,7 +77,9 @@ func Open(path string) (*DB, error) {
 			stream_chunks INTEGER NOT NULL DEFAULT 0, stream_chars INTEGER NOT NULL DEFAULT 0,
 			stream_retries INTEGER NOT NULL DEFAULT 0, first_content_ms DOUBLE NOT NULL DEFAULT 0,
 			max_gap_ms DOUBLE NOT NULL DEFAULT 0, upstream_ms DOUBLE NOT NULL DEFAULT 0,
-			eof_kind VARCHAR NOT NULL DEFAULT '', upstream_request_id VARCHAR NOT NULL DEFAULT ''
+			eof_kind VARCHAR NOT NULL DEFAULT '', upstream_request_id VARCHAR NOT NULL DEFAULT '',
+			cost_usd DOUBLE NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+			api_key VARCHAR NOT NULL DEFAULT ''
 		)`,
 		// Existing databases get the new diagnostic columns without data loss.
 		// DuckDB does not allow constraints in ADD COLUMN, so backfill NULLs.
@@ -89,6 +91,9 @@ func Open(path string) (*DB, error) {
 		`ALTER TABLE request_metrics ADD COLUMN IF NOT EXISTS upstream_ms DOUBLE`,
 		`ALTER TABLE request_metrics ADD COLUMN IF NOT EXISTS eof_kind VARCHAR`,
 		`ALTER TABLE request_metrics ADD COLUMN IF NOT EXISTS upstream_request_id VARCHAR`,
+		`ALTER TABLE request_metrics ADD COLUMN IF NOT EXISTS cost_usd DOUBLE`,
+		`ALTER TABLE request_metrics ADD COLUMN IF NOT EXISTS attempts INTEGER`,
+		`ALTER TABLE request_metrics ADD COLUMN IF NOT EXISTS api_key VARCHAR`,
 		`UPDATE request_metrics SET stream_chunks=0 WHERE stream_chunks IS NULL`,
 		`UPDATE request_metrics SET stream_chars=0 WHERE stream_chars IS NULL`,
 		`UPDATE request_metrics SET stream_retries=0 WHERE stream_retries IS NULL`,
@@ -97,6 +102,9 @@ func Open(path string) (*DB, error) {
 		`UPDATE request_metrics SET upstream_ms=0 WHERE upstream_ms IS NULL`,
 		`UPDATE request_metrics SET eof_kind='' WHERE eof_kind IS NULL`,
 		`UPDATE request_metrics SET upstream_request_id='' WHERE upstream_request_id IS NULL`,
+		`UPDATE request_metrics SET cost_usd=0 WHERE cost_usd IS NULL`,
+		`UPDATE request_metrics SET attempts=0 WHERE attempts IS NULL`,
+		`UPDATE request_metrics SET api_key='' WHERE api_key IS NULL`,
 		`CREATE INDEX IF NOT EXISTS request_metrics_timestamp_idx ON request_metrics(timestamp_ms)`,
 		`CREATE TABLE IF NOT EXISTS rate_events (
 			sequence BIGINT NOT NULL, timestamp_ms BIGINT NOT NULL, provider VARCHAR NOT NULL,
@@ -184,13 +192,13 @@ func (db *DB) InsertMetric(m types.RequestMetrics) error {
 	if db.db == nil {
 		return errors.New("DuckDB is closed")
 	}
-	_, err := db.db.Exec(`INSERT INTO request_metrics VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err := db.db.Exec(`INSERT INTO request_metrics VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		m.RequestID, m.Model, m.Provider, m.IsStream, m.UpstreamLatencyMs, m.TotalProxyMs,
 		m.TTFTMs, m.GenerationTimeMs, m.UpstreamStatus, m.Timestamp, m.PromptTokens,
 		m.CompletionTokens, m.TotalTokens, m.TokensPerSecond, m.FinishReason,
 		m.MaxTokensRequested, m.ErrorType, m.ErrorMessage,
 		m.Chunks, m.Chars, m.Retries, m.FirstContentMs, m.MaxGapMs, m.UpstreamMs,
-		m.EOFKind, m.UpstreamRequestID)
+		m.EOFKind, m.UpstreamRequestID, m.CostUSD, m.Attempts, m.APIKey)
 	return err
 }
 
@@ -198,7 +206,8 @@ const metricColumns = `request_id, model, provider, is_stream, upstream_latency_
 	total_proxy_ms, ttft_ms, generation_time_ms, upstream_status, timestamp_ms,
 	prompt_tokens, completion_tokens, total_tokens, tokens_per_second, finish_reason,
 	max_tokens_requested, error_type, error_message, stream_chunks, stream_chars,
-	stream_retries, first_content_ms, max_gap_ms, upstream_ms, eof_kind, upstream_request_id`
+	stream_retries, first_content_ms, max_gap_ms, upstream_ms, eof_kind, upstream_request_id,
+	cost_usd, attempts, api_key`
 
 func (db *DB) LoadMetrics(limit int) ([]types.RequestMetrics, error) {
 	if limit < 1 {
@@ -234,7 +243,7 @@ func (db *DB) loadMetrics(query string, arg any, reverse bool) ([]types.RequestM
 			&m.TotalTokens, &m.TokensPerSecond, &m.FinishReason, &m.MaxTokensRequested,
 			&m.ErrorType, &m.ErrorMessage, &m.Chunks, &m.Chars, &m.Retries,
 			&m.FirstContentMs, &m.MaxGapMs, &m.UpstreamMs, &m.EOFKind,
-			&m.UpstreamRequestID); err != nil {
+			&m.UpstreamRequestID, &m.CostUSD, &m.Attempts, &m.APIKey); err != nil {
 			return nil, err
 		}
 		metrics = append(metrics, m)

@@ -12,7 +12,7 @@ import (
 func TestAuthFailureIsLogged(t *testing.T) {
 	logger.Configure(false, false, false)
 	before := len(logger.Tail(10_000))
-	h := Auth("secret", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	h := Auth("secret", nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	rec := httptest.NewRecorder()

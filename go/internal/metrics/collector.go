@@ -45,6 +45,8 @@ type Collector struct {
 	totalChars          int
 	usage               map[string]float64
 	finishReason        string
+	attempts            int
+	apiKey              string
 	pendingLine         string
 	streamDone          bool
 	streamError         *ErrorInfo
@@ -151,6 +153,36 @@ func (c *Collector) SetEOFKind(kind string) { c.eofKind = kind }
 
 // SetUpstreamRequestID records the upstream correlation header (never a secret).
 func (c *Collector) SetUpstreamRequestID(id string) { c.upstreamRequestID = id }
+
+// SetModelProvider retargets the collector when a fallback chain moves to
+// another provider/model.
+func (c *Collector) SetModelProvider(model, provider string) {
+	c.model = model
+	c.provider = provider
+}
+
+// SetAttempts records how many upstream candidates were tried.
+func (c *Collector) SetAttempts(n int) { c.attempts = n }
+
+// SetAPIKey records the virtual key name that made the request.
+func (c *Collector) SetAPIKey(name string) { c.apiKey = name }
+
+// applyGatewayFields fills the cost/key/attempts fields of a finished metric.
+// Cost is USD per 1M tokens from cfg.ModelPrices, matched by resolved model ID
+// first and by the provider-stripped ID second.
+func (c *Collector) applyGatewayFields(m *types.RequestMetrics) {
+	m.Attempts = c.attempts
+	m.APIKey = c.apiKey
+	price, ok := c.cfg.ModelPrices[m.Model]
+	if !ok {
+		if idx := strings.Index(m.Model, "/"); idx >= 0 {
+			price, ok = c.cfg.ModelPrices[m.Model[idx+1:]]
+		}
+	}
+	if ok {
+		m.CostUSD = m.PromptTokens*price.Input/1e6 + m.CompletionTokens*price.Output/1e6
+	}
+}
 
 // MarkUpstreamStart starts the upstream-stream clock; call it again after a retry.
 func (c *Collector) MarkUpstreamStart() { c.upstreamStartTime = time.Now() }
@@ -477,15 +509,16 @@ func (c *Collector) SetStreamError(info *ErrorInfo) { c.streamError = info }
 func (c *Collector) StreamFinished() bool { return c.streamDone }
 
 func (c *Collector) writeMetrics(m types.RequestMetrics) {
+	c.applyGatewayFields(&m)
 	// One ordered line per request so the server log / TUI shows what happened,
 	// comparable to the TS [METRICS] block: timing, tokens, finish reason.
-	logger.Info("[metrics] id=%s model=%s provider=%s status=%d stream=%t max_tokens=%.0f ttft=%.0fms gen=%.0fms total=%.0fms prompt=%d completion=%d tok/s=%.2f finish=%s chunks=%d chars=%d first_content=%.0fms gap=%.0fms upstream=%.0fms retries=%d eof=%s upstream_id=%s%s",
+	logger.Info("[metrics] id=%s model=%s provider=%s status=%d stream=%t max_tokens=%.0f ttft=%.0fms gen=%.0fms total=%.0fms prompt=%d completion=%d tok/s=%.2f finish=%s chunks=%d chars=%d first_content=%.0fms gap=%.0fms upstream=%.0fms retries=%d eof=%s upstream_id=%s cost=$%.6f key=%s attempts=%d%s",
 		m.RequestID, m.Model, m.Provider, m.UpstreamStatus, m.IsStream, m.MaxTokensRequested,
 		m.TTFTMs, m.GenerationTimeMs, m.TotalProxyMs,
 		int(m.PromptTokens), int(m.CompletionTokens), m.TokensPerSecond,
 		orDash(m.FinishReason), c.chunkCount, c.totalChars,
 		m.FirstContentMs, m.MaxGapMs, m.UpstreamMs, m.Retries,
-		orDash(m.EOFKind), orDash(m.UpstreamRequestID), errSuffix(m))
+		orDash(m.EOFKind), orDash(m.UpstreamRequestID), m.CostUSD, orDash(m.APIKey), m.Attempts, errSuffix(m))
 	// A missing finish_reason is worth warning about even when the stream
 	// already carries an error (e.g. incomplete_stream): that is exactly the
 	// case where the client received an injected error event instead of a

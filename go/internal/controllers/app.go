@@ -41,7 +41,9 @@ type App struct {
 	catalogs      map[string]catalogEntry
 	compressStore *compress.CcrStore
 	replay        *ReplayStore
-
+	// vkWindows holds the per-virtual-key sliding windows (name → window).
+	vkMu      sync.Mutex
+	vkWindows map[string]*keyWindow
 	// lastContext is the token estimate of the most recent request, shown by
 	// /debug/slots and the TUI.
 	lastContext atomic.Pointer[utils.ContextEstimate]
@@ -168,7 +170,7 @@ func newApp(cfg types.Config, db *storage.DB) (*App, error) {
 		return nil, err
 	}
 	app := &App{Cfg: cfg, Store: store, Limiter: limiter, Proc: processor.New(cfg, limiter), DB: db,
-		embedBatch: embeddings.NewBatcher(8*time.Millisecond, 64), catalogs: make(map[string]catalogEntry), compressStore: compress.NewCcrStore(), replay: NewReplayStore()}
+		embedBatch: embeddings.NewBatcher(8*time.Millisecond, 64), catalogs: make(map[string]catalogEntry), compressStore: compress.NewCcrStore(), replay: NewReplayStore(), vkWindows: make(map[string]*keyWindow)}
 	if db != nil {
 		traces, err := db.LoadTraces(1000)
 		if err != nil {
@@ -265,7 +267,7 @@ func (a *App) Handler() http.Handler {
 		}
 	})
 
-	return middleware.CORS(recoverMiddleware(middleware.AuthPath(a.Cfg.ProxyAPIKey, accessLog(dispatch))))
+	return middleware.CORS(recoverMiddleware(middleware.AuthPath(a.Cfg.ProxyAPIKey, a.Cfg.VirtualKeys, accessLog(dispatch))))
 }
 
 // statusRecorder captures the response status and byte count for the access

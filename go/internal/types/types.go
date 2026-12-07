@@ -60,13 +60,34 @@ type Config struct {
 	// Host is the bind address; empty means 127.0.0.1 (loopback only).
 	Host string
 
-	// On-disk rotating logs: LogDir is the directory ("logs" by default;
-	// "off"/"none"/"false" disables), rotated at LogMaxBytes keeping
-	// LogMaxBackups timestamped backups.
 	LogDir        string
 	LogMaxBytes   int64
 	LogMaxBackups int
 	DuckDBPath    string
+
+	// VirtualKeys are additional API keys accepted on the /:token/v1/...
+	// routes, parsed from the VIRTUAL_KEYS JSON env var. The master
+	// ProxyAPIKey is always accepted and is not rate limited per key.
+	VirtualKeys []VirtualKey
+	// ModelPrices maps a resolved model ID (or provider-prefixed alias) to
+	// its USD price per 1M tokens, parsed from the MODEL_PRICES JSON env var.
+	ModelPrices map[string]ModelPrice
+}
+
+// VirtualKey is one entry of the VIRTUAL_KEYS JSON array.
+type VirtualKey struct {
+	Key  string `json:"key"`
+	Name string `json:"name"`
+	// RequestsPerMinute is the per-key sliding-window ceiling; 0 = unlimited.
+	RequestsPerMinute int `json:"rpm"`
+	// Models optionally restricts which model prefixes this key may call.
+	Models []string `json:"models,omitempty"`
+}
+
+// ModelPrice is the USD cost per 1M tokens for one model.
+type ModelPrice struct {
+	Input  float64 `json:"input"`
+	Output float64 `json:"output"`
 }
 
 // MessageContentPart is a single part of a multimodal chat message.
@@ -107,6 +128,31 @@ func (p Payload) Model() string {
 // SetModel sets the "model" field.
 func (p Payload) SetModel(v string) {
 	p["model"] = v
+}
+
+// ModelList returns the "model" field as an ordered candidate list. A string
+// yields one candidate; an array of strings yields all of them (fallback
+// chain). Anything else yields nil.
+func (p Payload) ModelList() []string {
+	if p == nil {
+		return nil
+	}
+	switch v := p["model"].(type) {
+	case string:
+		if v == "" {
+			return nil
+		}
+		return []string{v}
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 // Stream reports whether the request asks for an SSE stream.
@@ -247,4 +293,9 @@ type RequestMetrics struct {
 	UpstreamMs        float64
 	EOFKind           string
 	UpstreamRequestID string
+
+	// Cost tracking and gateway metadata (persisted in DuckDB).
+	CostUSD  float64 // USD charged for this request, from ModelPrices
+	Attempts int     // upstream candidates tried (fallback chain length used)
+	APIKey   string  // virtual key name that made the request ("master" or unset)
 }

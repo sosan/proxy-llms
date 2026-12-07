@@ -222,3 +222,79 @@ func TestGinapseKeepAliveAndSessionEndAreForwarded(t *testing.T) {
 	post(map[string]string{"X-Ginapse-Project": "p", "X-Ginapse-Session": "s1", "X-Ginapse-Session-End": "true"})
 	_ = waitForCall(t, calls, "/internal/mem/session/end")
 }
+
+// TestGinapseGoServeUsesServerSessionID verifies that when ginapse-go answers
+// /api/sessions/start with its own generated UUID, keep-alive and session end
+// target that server-side ID instead of the client-provided X-Ginapse-Session.
+func TestGinapseGoServeUsesServerSessionID(t *testing.T) {
+	calls := make(chan string, 16)
+	ginapse := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := ""
+		if r.Body != nil {
+			b, _ := io.ReadAll(r.Body)
+			body = string(b)
+		}
+		calls <- r.Method + " " + r.URL.Path + " " + body
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/sessions/start":
+			_, _ = w.Write([]byte(`{"session_id":"srv-uuid-123","previous_context":[]}`))
+		case strings.HasPrefix(r.URL.Path, "/api/context/"):
+			_, _ = w.Write([]byte(`[{"type":"learning","room":"general","content":"ctx"}]`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer ginapse.Close()
+
+	upstream := fakeUpstream(t)
+	defer upstream.Close()
+	cfg := types.Config{
+		NVIDIABaseURL:   upstream.URL,
+		GinapseEnabled:  true,
+		GinapseLocalURL: ginapse.URL,
+		GinapseMode:     "go-serve",
+		GinapseToken:    "gtoken",
+	}
+	h := New(cfg).Handler()
+	post := func(headers map[string]string) {
+		req := httptest.NewRequest(http.MethodPost, "/tok/v1/chat/completions",
+			strings.NewReader(`{"model":"nvidia/moonshotai/kimi-k3","messages":[{"role":"user","content":"hi"}],"stream":false}`))
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+
+	post(map[string]string{"X-Ginapse-Project": "psrv", "X-Ginapse-Session": "client-s1", "X-Ginapse-Session-Start": "true"})
+	_ = waitForCall(t, calls, "POST /api/sessions/start")
+
+	// Wait until the start response has been processed and the server UUID stored.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		ginapseMu.Lock()
+		e, ok := ginapseSessions["psrv"]
+		ginapseMu.Unlock()
+		if ok && e.ServerID == "srv-uuid-123" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ServerID not stored after session/start; entry=%+v ok=%v", e, ok)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	post(map[string]string{"X-Ginapse-Project": "psrv", "X-Ginapse-Session": "client-s1", "X-Ginapse-Session-Keep-Alive": "true"})
+	if call := waitForCall(t, calls, "/api/sessions/keep-alive"); !strings.Contains(call, "srv-uuid-123") {
+		t.Fatalf("keep-alive must use the server session ID, got: %s", call)
+	}
+
+	post(map[string]string{"X-Ginapse-Project": "psrv", "X-Ginapse-Session": "client-s1", "X-Ginapse-Session-End": "true"})
+	if call := waitForCall(t, calls, "/api/sessions/srv-uuid-123/end"); !strings.Contains(call, "POST /api/sessions/srv-uuid-123/end") {
+		t.Fatalf("session end must POST to the server session ID, got: %s", call)
+	}
+}

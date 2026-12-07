@@ -74,6 +74,7 @@ var knownKeys = []string{
 	"NIM_SLOT_DELAY_MS", "NIM_MAX_QUEUE_DELAY_MS", "NIM_MAX_CONCURRENT",
 	"NIM_MAX_CONTEXT_TOKENS", "PORT", "HOST",
 	"LOG_DIR", "LOG_MAX_BYTES", "LOG_MAX_BACKUPS", "DUCKDB_PATH",
+	"VIRTUAL_KEYS", "MODEL_PRICES",
 }
 
 // readConfigFile parses KEY=VALUE lines. Values may reference other variables
@@ -359,5 +360,47 @@ func LoadConfig(options ...Options) types.Config {
 		LogMaxBytes:                 int64Env("LOG_MAX_BYTES", 10<<20),
 		LogMaxBackups:               intEnv("LOG_MAX_BACKUPS", 5),
 		DuckDBPath:                  duckDBPath,
+		VirtualKeys:                 parseVirtualKeys(get("VIRTUAL_KEYS")),
+		ModelPrices:                 parseModelPrices(get("MODEL_PRICES")),
 	}
+}
+
+// parseVirtualKeys decodes the VIRTUAL_KEYS JSON array. Empty or invalid input
+// yields nil (feature disabled) and never fails startup.
+func parseVirtualKeys(raw string) []types.VirtualKey {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var keys []types.VirtualKey
+	if err := json.Unmarshal([]byte(raw), &keys); err != nil {
+		logger.Warn("VIRTUAL_KEYS is not a valid JSON array, ignoring: %v", err)
+		return nil
+	}
+	out := keys[:0]
+	for _, k := range keys {
+		if k.Key == "" {
+			continue
+		}
+		if k.Name == "" {
+			k.Name = k.Key
+		}
+		out = append(out, k)
+	}
+	return out
+}
+
+// parseModelPrices decodes the MODEL_PRICES JSON object mapping a model ID to
+// {"input": USD/1M, "output": USD/1M}.
+func parseModelPrices(raw string) map[string]types.ModelPrice {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var prices map[string]types.ModelPrice
+	if err := json.Unmarshal([]byte(raw), &prices); err != nil {
+		logger.Warn("MODEL_PRICES is not a valid JSON object, ignoring: %v", err)
+		return nil
+	}
+	return prices
 }

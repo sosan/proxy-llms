@@ -36,6 +36,7 @@ KEYS=(
   NIM_MAX_CONTEXT_TOKENS
   PORT HOST
   LOG_DIR LOG_MAX_BYTES LOG_MAX_BACKUPS DUCKDB_PATH
+  VIRTUAL_KEYS MODEL_PRICES
 )
 # Keep KEYS in sync with knownKeys in internal/config/env.go.
 

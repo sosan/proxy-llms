@@ -3,12 +3,35 @@
 package middleware
 
 import (
+	"context"
 	"crypto/subtle"
 	"net/http"
 
 	"proxy-llms-go/internal/logger"
+	"proxy-llms-go/internal/types"
 	"proxy-llms-go/internal/utils"
 )
+
+// ctxKeyName carries the authenticated API key name ("master" for the
+// PROXY_API_KEY, or the virtual key's name) down to the controllers.
+type ctxKeyName struct{}
+
+// MasterKeyName is the context value used when the master PROXY_API_KEY
+// authenticated the request.
+const MasterKeyName = "master"
+
+// WithKeyName returns a request context carrying the authenticated key name.
+func WithKeyName(r *http.Request, name string) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), ctxKeyName{}, name))
+}
+
+// KeyName returns the authenticated API key name, or "" when unset.
+func KeyName(r *http.Request) string {
+	if name, ok := r.Context().Value(ctxKeyName{}).(string); ok {
+		return name
+	}
+	return ""
+}
 
 // CORS mirrors Hono's default cors() middleware.
 func CORS(next http.Handler) http.Handler {
@@ -26,29 +49,44 @@ func CORS(next http.Handler) http.Handler {
 	})
 }
 
-// Auth validates the first non-empty path segment against PROXY_API_KEY.
-// When the key is empty, authentication is disabled (matching proxy-auth.ts).
-func Auth(apiKey string, next http.Handler) http.Handler {
+// Auth validates the first non-empty path segment against PROXY_API_KEY or any
+// virtual key. When the master key is empty and no virtual keys exist,
+// authentication is disabled (matching proxy-auth.ts). On success the key name
+// is stored in the request context (see KeyName).
+func Auth(apiKey string, vkeys []types.VirtualKey, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if apiKey == "" {
+		if apiKey == "" && len(vkeys) == 0 {
 			next.ServeHTTP(w, r)
 			return
 		}
 		segments := splitPath(r.URL.Path)
-		if len(segments) == 0 || !equal(segments[0], apiKey) {
+		name := ""
+		if len(segments) > 0 {
+			if apiKey != "" && equal(segments[0], apiKey) {
+				name = MasterKeyName
+			} else {
+				for i := range vkeys {
+					if equal(segments[0], vkeys[i].Key) {
+						name = vkeys[i].Name
+						break
+					}
+				}
+			}
+		}
+		if name == "" {
 			// Never log the token itself: the first path segment IS the
 			// attempted token, so redact it before logging.
 			logger.Error("[auth] Unauthorized: %s %s from %s", r.Method, RedactToken(r.URL.Path), r.RemoteAddr)
 			utils.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "Unauthorized"}, nil)
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, WithKeyName(r, name))
 	})
 }
 
 // AuthPath applies Auth only to the /:proxyToken/v1/... routes, leaving the
 // public /health, /metrics, /api and /stop routes untouched.
-func AuthPath(apiKey string, next http.Handler) http.Handler {
+func AuthPath(apiKey string, vkeys []types.VirtualKey, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		segments := splitPath(r.URL.Path)
 		// Two shapes are protected: /:token/v1/... and the tokenless harness
@@ -63,7 +101,7 @@ func AuthPath(apiKey string, next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		Auth(apiKey, next).ServeHTTP(w, r)
+		Auth(apiKey, vkeys, next).ServeHTTP(w, r)
 	})
 }
 
