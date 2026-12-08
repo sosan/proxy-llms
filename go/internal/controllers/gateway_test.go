@@ -168,3 +168,48 @@ func TestCostTracking(t *testing.T) {
 		t.Fatalf("attempts=%d, want 1", m.Attempts)
 	}
 }
+
+func TestGinapseHeartbeat(t *testing.T) {
+	var calls int
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.URL.Path != "/api/stats" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"total_observations":0}`)
+	}))
+	defer up.Close()
+	cfg := types.Config{
+		GinapseEnabled:  true,
+		GinapseMode:     "go",
+		GinapseLocalURL: up.URL,
+		NVIDIABaseURL:   up.URL,
+	}
+	app := New(cfg)
+	defer app.Close()
+	app.ginapseHeartbeat()
+	h := app.GinapseStatus()
+	if h == nil || !h.OK || h.Checks < 1 || h.URL != up.URL {
+		t.Fatalf("health after ok: %+v", h)
+	}
+	before := h.Checks
+	app.ginapseHeartbeat()
+	if h = app.GinapseStatus(); h == nil || h.Checks <= before {
+		t.Fatalf("checks not incremented: before=%d now=%+v", before, h)
+	}
+	// /debug/slots carries the ginapse block.
+	rec := doJSON(t, app.Handler(), http.MethodGet, "/debug/slots", "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ginapse"`) {
+		t.Fatalf("debug/slots missing ginapse: %d %s", rec.Code, rec.Body.String())
+	}
+	// Failing upstream flips OK to false with the status in Error.
+	up.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	app.ginapseHeartbeat()
+	if h = app.GinapseStatus(); h == nil || h.OK || !strings.Contains(h.Error, "500") {
+		t.Fatalf("health after 500: %+v", h)
+	}
+}

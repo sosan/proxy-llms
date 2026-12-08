@@ -31,6 +31,9 @@ func (a *App) HandleSlotDebug(w http.ResponseWriter, r *http.Request) {
 		"circuitRemainingMs":   snap.CircuitRemainingMs,
 		"traces":               a.RecentTraces(8),
 	}
+	if h := a.GinapseStatus(); h != nil {
+		body["ginapse"] = h
+	}
 	if ctx := a.LastContext(); ctx != nil {
 		body["context"] = ctx
 	}

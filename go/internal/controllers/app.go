@@ -50,8 +50,12 @@ type App struct {
 	// lastMetrics is the recorded metrics of the most recent request, shown
 	// by /debug/slots and the TUI for performance comparison.
 	lastMetrics atomic.Pointer[types.RequestMetrics]
-	traceMu     sync.RWMutex
-	traces      []tracing.Record
+	// ginapseHealth holds the last heartbeat result against the ginapse
+	// server, shown by /debug/slots and the TUI.
+	ginapseHealth atomic.Pointer[GinapseHealth]
+	hbStop        chan struct{}
+	traceMu       sync.RWMutex
+	traces        []tracing.Record
 }
 
 // trackMetrics records the latest request metrics for /debug/slots and the TUI.
@@ -184,12 +188,23 @@ func newApp(cfg types.Config, db *storage.DB) (*App, error) {
 	if latest := store.Latest(); latest != nil {
 		app.trackMetrics(*latest)
 	}
+	if base := app.ginapseBaseURL(); base != "" && app.ginapseGoServe() {
+		app.hbStop = make(chan struct{})
+		go app.ginapseHeartbeatLoop(app.hbStop)
+	}
 	return app, nil
 }
 
 // Close releases the embedded engine connection without deleting its data.
 func (a *App) Close() {
-	if a != nil && a.DB != nil {
+	if a == nil {
+		return
+	}
+	if a.hbStop != nil {
+		close(a.hbStop)
+		a.hbStop = nil
+	}
+	if a.DB != nil {
 		a.DB.Close()
 	}
 }

@@ -44,6 +44,27 @@ func TestRenderSlots(t *testing.T) {
 	}
 }
 
+func TestRenderSlotsGinapse(t *testing.T) {
+	ok := renderSlots(Snapshot{Ginapse: &GinapseInfo{
+		URL: "http://127.0.0.1:7437", OK: true, LatencyMs: 12, Checks: 7,
+	}}, nil, 40, 30)
+	for _, want := range []string{"ginapse:", "http://127.0.0.1:7437", "latencia=12ms", "checks=7"} {
+		if !strings.Contains(ok, want) {
+			t.Errorf("ok frame missing %q: %s", want, ok)
+		}
+	}
+	down := renderSlots(Snapshot{Ginapse: &GinapseInfo{
+		URL: "http://127.0.0.1:7437", OK: false, Error: "HTTP 500",
+	}}, nil, 40, 30)
+	if !strings.Contains(down, "HTTP 500") {
+		t.Errorf("down frame missing error: %s", down)
+	}
+	off := renderSlots(Snapshot{}, nil, 40, 30)
+	if !strings.Contains(off, "ginapse: desactivado") {
+		t.Errorf("off frame missing disabled marker: %s", off)
+	}
+}
+
 func TestScrollbarIsRendered(t *testing.T) {
 	content := "linea1\nlinea2\nlinea3"
 	frame := withScrollbar(content, 20, 3, 1, 10)

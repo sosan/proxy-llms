@@ -336,6 +336,79 @@ func (a *App) applyGinapseContext(r *http.Request, payload types.Payload) *Ginap
 	return gctx
 }
 
+// GinapseHealth is the result of one heartbeat against the ginapse server.
+type GinapseHealth struct {
+	URL         string `json:"url"`
+	OK          bool   `json:"ok"`
+	LatencyMs   int64  `json:"latencyMs"`
+	Checks      int64  `json:"checks"`
+	LastCheckMs int64  `json:"lastCheckMs"`
+	Error       string `json:"error,omitempty"`
+}
+
+const ginapseHeartbeatInterval = 10 * time.Second
+
+// ginapseHeartbeatLoop pings ginapse every interval until stop is closed.
+func (a *App) ginapseHeartbeatLoop(stop <-chan struct{}) {
+	a.ginapseHeartbeat()
+	ticker := time.NewTicker(ginapseHeartbeatInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			a.ginapseHeartbeat()
+		}
+	}
+}
+
+// ginapseHeartbeat performs one GET /api/stats against the ginapse Go server
+// with a short timeout and records latency + status in ginapseHealth.
+func (a *App) ginapseHeartbeat() {
+	base := a.ginapseBaseURL()
+	if base == "" {
+		return
+	}
+	start := time.Now()
+	h := &GinapseHealth{URL: base, LastCheckMs: start.UnixMilli()}
+	req, err := http.NewRequest(http.MethodGet, base+"/api/stats", nil)
+	if err != nil {
+		h.Error = err.Error()
+	} else {
+		if a.Cfg.GinapseToken != "" {
+			req.Header.Set("Authorization", "Bearer "+a.Cfg.GinapseToken)
+		}
+		client := &http.Client{Timeout: 3 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			h.Error = err.Error()
+		} else {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			h.LatencyMs = time.Since(start).Milliseconds()
+			h.OK = isOK(resp)
+			if !h.OK {
+				h.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			}
+		}
+	}
+	h.Checks = 1
+	if prev := a.ginapseHealth.Load(); prev != nil {
+		h.Checks = prev.Checks + 1
+	}
+	a.ginapseHealth.Store(h)
+	if h.OK {
+		logger.Debug("[ginapse] heartbeat ok %s en %dms", base, h.LatencyMs)
+	} else {
+		logger.Warn("[ginapse] heartbeat falló %s: %s", base, h.Error)
+	}
+}
+
+// GinapseStatus returns the last heartbeat result, or nil when the heartbeat
+// loop is not running (ginapse disabled or not in go-serve mode).
+func (a *App) GinapseStatus() *GinapseHealth { return a.ginapseHealth.Load() }
+
 func isOK(resp *http.Response) bool { return resp.StatusCode >= 200 && resp.StatusCode < 300 }
 
 func formatContextSystemMessage(project string, observations []map[string]any) string {

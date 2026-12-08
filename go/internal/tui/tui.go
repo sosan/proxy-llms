@@ -53,6 +53,17 @@ type LastRequest struct {
 	Error      string  `json:"error"`
 }
 
+// GinapseInfo mirrors the "ginapse" object of the /debug/slots response: the
+// last heartbeat against the ginapse server (latency included).
+type GinapseInfo struct {
+	URL         string `json:"url"`
+	OK          bool   `json:"ok"`
+	LatencyMs   int64  `json:"latencyMs"`
+	Checks      int64  `json:"checks"`
+	LastCheckMs int64  `json:"lastCheckMs"`
+	Error       string `json:"error,omitempty"`
+}
+
 // Snapshot mirrors the /debug/slots response.
 type Snapshot struct {
 	Provider           string           `json:"provider"`
@@ -69,6 +80,7 @@ type Snapshot struct {
 	MaxConcurrent      int              `json:"maxConcurrent"`
 	CircuitOpen        bool             `json:"circuitOpen"`
 	CircuitRemainingMs int64            `json:"circuitRemainingMs"`
+	Ginapse            *GinapseInfo     `json:"ginapse,omitempty"`
 	Context            *ContextInfo     `json:"context,omitempty"`
 	LastRequest        *LastRequest     `json:"lastRequest,omitempty"`
 	Traces             []tracing.Record `json:"traces,omitempty"`
@@ -946,6 +958,21 @@ func renderSlots(s Snapshot, fetchErr error, width, maxRows int) string {
 		b.WriteString("\n")
 	}
 	fmt.Fprintf(&b, "proveedor: %s\n", s.Provider)
+	if g := s.Ginapse; g != nil {
+		if g.OK {
+			fmt.Fprintf(&b, "ginapse: %s %s latencia=%dms checks=%d\n",
+				okStyle.Render("●"), g.URL, g.LatencyMs, g.Checks)
+		} else {
+			errMsg := g.Error
+			if errMsg == "" {
+				errMsg = "sin respuesta"
+			}
+			fmt.Fprintf(&b, "ginapse: %s %s — %s\n", badStyle.Render("●"), g.URL, errMsg)
+		}
+	} else {
+		b.WriteString(dimStyle.Render("ginapse: desactivado"))
+		b.WriteString("\n")
+	}
 	fmt.Fprintf(&b, "usa=%d  libre=%d  limite=%d  ventana=%ds\n", s.Used, s.Free, s.Limit, s.WindowMs/1000)
 	fmt.Fprintf(&b, "inflight=%d/%d  circuito=", s.Inflight, s.MaxConcurrent)
 	if s.CircuitOpen {
